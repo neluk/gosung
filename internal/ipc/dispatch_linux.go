@@ -3,11 +3,12 @@ package ipc
 import (
 	"errors"
 
+	"gosung/internal/lease"
 	"gosung/internal/lifecycle"
 	"gosung/internal/policy"
 )
 
-func dispatch(service *lifecycle.Service, request Request, uid uint32) (Response, bool) {
+func dispatch(service *lifecycle.Service, request Request, uid uint32, timing lease.Timing) (Response, bool) {
 	reply := Response{Version: Version, OK: true}
 	var err error
 	var published bool
@@ -35,6 +36,11 @@ func dispatch(service *lifecycle.Service, request Request, uid uint32) (Response
 		var status lifecycle.Status
 		status, err = service.RevokeBy(request.grantID(), uid)
 		reply.Session = toSession(status)
+	case AcquireLease, RenewLease:
+		var grant lease.Grant
+		grant, err = service.WatchdogLease(uid, request.leaseRequest(), timing)
+		reply.Lease = &grant
+		published = err == nil
 	case Redeem, Admit, SessionStatus, Terminate:
 		operation := lifecycle.AdapterStatus
 		if request.Operation == Redeem {

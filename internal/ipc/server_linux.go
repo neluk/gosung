@@ -11,7 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gosung/internal/lease"
 	"gosung/internal/lifecycle"
+	"gosung/internal/unixwire"
 )
 
 const (
@@ -28,6 +30,7 @@ type Server struct {
 	access  *socket
 	roles   peerRoles
 	timeout time.Duration
+	timing  lease.Timing
 
 	mu          sync.Mutex
 	stopping    bool
@@ -44,11 +47,19 @@ type Server struct {
 // Listen uses root credentials for administration and registry-bound non-root
 // UIDs for access. The runtime directory must already be provisioned.
 func Listen(service *lifecycle.Service, directory string, accessGID uint32) (*Server, error) {
-	return listen(service, directory, accessGID, peerRoles{daemon: uint32(os.Geteuid())}, requestTimeout)
+	return ListenWithTiming(service, directory, accessGID, lease.DefaultTiming())
+}
+
+func ListenWithTiming(service *lifecycle.Service, directory string, accessGID uint32, timing lease.Timing) (*Server, error) {
+	return listenConfigured(service, directory, accessGID, peerRoles{daemon: uint32(os.Geteuid())}, requestTimeout, timing)
 }
 
 func listen(service *lifecycle.Service, directory string, gid uint32, roles peerRoles, timeout time.Duration) (*Server, error) {
-	if service == nil || directory == "" || gid == ^uint32(0) {
+	return listenConfigured(service, directory, gid, roles, timeout, lease.DefaultTiming())
+}
+
+func listenConfigured(service *lifecycle.Service, directory string, gid uint32, roles peerRoles, timeout time.Duration, timing lease.Timing) (*Server, error) {
+	if service == nil || directory == "" || gid == ^uint32(0) || !timing.Valid() {
 		return nil, errors.New("invalid IPC configuration")
 	}
 	dir, err := filepath.Abs(directory)
@@ -69,7 +80,7 @@ func listen(service *lifecycle.Service, directory string, gid uint32, roles peer
 		return nil, errors.Join(fmt.Errorf("create access socket: %w", err), adminListener.close(), lock.Close())
 	}
 	server := &Server{
-		service: service, dir: lock, admin: adminListener, access: accessListener, roles: roles, timeout: timeout,
+		service: service, dir: lock, admin: adminListener, access: accessListener, roles: roles, timeout: timeout, timing: timing,
 		connections: make(map[*net.UnixConn]struct{}), request: make(chan struct{}, 1),
 		listenErr: make(chan error, 2), done: make(chan struct{}),
 	}
@@ -122,15 +133,15 @@ func (s *Server) serve(conn *net.UnixConn, socket endpoint) {
 	if err := conn.SetDeadline(deadline); err != nil {
 		return
 	}
-	uid, err := peerUID(conn)
+	uid, err := unixwire.PeerUID(conn)
 	if err != nil || !s.roles.permits(socket, uid) {
 		writeResponse(conn, rejection(forbidden))
 		return
 	}
-	frame, err := readFrame(conn)
+	frame, err := unixwire.ReadFrame(conn)
 	if err != nil {
 		switch {
-		case errors.Is(err, errFrameTooLarge):
+		case errors.Is(err, unixwire.ErrFrameTooLarge):
 			writeResponse(conn, rejection(tooLarge))
 		case errors.Is(err, os.ErrDeadlineExceeded):
 			writeResponse(conn, rejection(timedOut))
@@ -164,7 +175,7 @@ func (s *Server) serve(conn *net.UnixConn, socket endpoint) {
 	if stopping || ctx.Err() != nil {
 		return
 	}
-	reply, authorization := dispatch(s.service, request, uid)
+	reply, authorization := dispatch(s.service, request, uid, s.timing)
 	if ctx.Err() != nil {
 		return
 	}
@@ -188,9 +199,9 @@ func (r peerRoles) permits(socket endpoint, uid uint32) bool {
 }
 
 func writeResponse(conn *net.UnixConn, response Response) {
-	frame, err := encodeFrame(response)
+	frame, err := unixwire.EncodeFrame(response)
 	if err != nil {
-		frame, _ = encodeFrame(rejection(unavailable))
+		frame, _ = unixwire.EncodeFrame(rejection(unavailable))
 	}
 	_, _ = conn.Write(frame)
 }
@@ -227,7 +238,7 @@ func (s *Server) shutdown(ctx context.Context) {
 
 func (s *Server) Quiesce(context.Context) error {
 	if s.published.Load() {
-		return errors.New("an adapter received or could have received an authorization that Gosung cannot verify has ended")
+		return errors.New("an external authorization may have been published without evidence that the workload has ended")
 	}
 	return nil
 }

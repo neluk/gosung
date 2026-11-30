@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"gosung/internal/clock"
+	"gosung/internal/lease"
 	"gosung/internal/policy"
 )
 
@@ -53,6 +54,7 @@ type AuthorizationQuiescer interface {
 type Service struct {
 	mu           sync.Mutex
 	state        atomic.Uint32
+	generation   string
 	store        *DurableStore
 	owner        *serviceOwnership
 	shuttingDown bool
@@ -271,6 +273,7 @@ func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string, 
 		return s.handleFailure(err)
 	}
 	s.store.sqlite.running = running
+	s.generation = lease.NewToken()
 	s.state.Store(uint32(ServiceReady))
 	return nil
 }

@@ -3,6 +3,8 @@ package lifecycle
 import (
 	"database/sql"
 	"errors"
+
+	"gosung/internal/lease"
 )
 
 type Resource struct {
@@ -55,20 +57,7 @@ func (r Resource) valid() bool {
 		r.AdapterUID != ^uint32(0) && r.WatchdogUID != ^uint32(0) && r.AdapterUID != r.WatchdogUID
 }
 
-func ValidResourceID(id string) bool {
-	if len(id) == 0 || len(id) > 128 {
-		return false
-	}
-	for i, c := range []byte(id) {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
-			continue
-		}
-		if i == 0 || (c != '-' && c != '_' && c != '.' && c != ':') {
-			return false
-		}
-	}
-	return true
-}
+func ValidResourceID(id string) bool { return lease.ValidResource(id) }
 
 func loadResource(tx *sql.Tx, id string) (Resource, error) {
 	resource := Resource{ID: id}

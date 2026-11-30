@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"gosung/internal/clock"
+	"gosung/internal/lease"
 	"gosung/internal/lifecycle"
 	"gosung/internal/policy"
+	"gosung/internal/unixwire"
 )
 
 const testDay = "2025-04-03"
@@ -97,7 +99,7 @@ func requestRaw(t *testing.T, directory, socket, wire string) Response {
 	conn := dialTest(t, directory, socket)
 	defer conn.Close()
 	_, writeErr := io.WriteString(conn, wire)
-	data, err := readFrame(conn)
+	data, err := unixwire.ReadFrame(conn)
 	if err != nil {
 		t.Fatal(errors.Join(writeErr, err))
 	}
@@ -123,7 +125,7 @@ func dialTest(t *testing.T, directory, socket string) net.Conn {
 
 func callAccess(t *testing.T, directory string, op Operation, member, resource, want string) Response {
 	t.Helper()
-	request, err := encodeFrame(Request{Version: Version, Operation: op, Member: member, Resource: resource, Day: testDay})
+	request, err := unixwire.EncodeFrame(Request{Version: Version, Operation: op, Member: member, Resource: resource, Day: testDay})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +151,7 @@ func TestAdministratorIPCAndCredentialSeparation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		owner, group := uidGID(info)
+		owner, group := unixwire.UIDGID(info)
 		if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != want.mode || owner != uid || group != want.group {
 			t.Fatalf("%s metadata = %s uid=%d gid=%d", want.name, info.Mode(), owner, group)
 		}
@@ -259,6 +261,12 @@ func TestAdapterIPCResourceScopeAndUnsafePublication(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	client := WatchdogClient{Directory: f.dir, ServerUID: uid}
+	if _, err := client.RequestLease(context.Background(), lease.Request{
+		Scope: lease.Scope{Member: "alice", Resource: "desktop-a", Day: testDay}, Nonce: lease.NewToken(),
+	}); !errors.Is(err, lease.ErrDenied) {
+		t.Fatalf("adapter peer could request a watchdog lease: %v", err)
+	}
 	callAccess(t, f.dir, Redeem, "bob", "desktop-b", forbidden)
 	callAccess(t, f.dir, Redeem, "alice", "unknown", forbidden)
 	mismatch := callAccess(t, f.dir, Admit, "bob", "desktop-a", "")
@@ -353,7 +361,7 @@ func TestWireStrictSchemaAndBounds(t *testing.T) {
 	if got := requestRaw(t, f.dir, adminSocket, max+strings.Repeat(" ", MaxFrameBytes-len(max)-1)+"\n"); !got.OK {
 		t.Fatalf("maximum legitimate frame = %+v", got)
 	}
-	if _, err := encodeFrame(Response{Error: strings.Repeat("x", MaxFrameBytes)}); !errors.Is(err, errFrameTooLarge) {
+	if _, err := unixwire.EncodeFrame(Response{Error: strings.Repeat("x", MaxFrameBytes)}); !errors.Is(err, unixwire.ErrFrameTooLarge) {
 		t.Fatalf("oversized response = %v", err)
 	}
 	for _, bad := range []string{
@@ -379,11 +387,11 @@ func TestIPCConnectionCapDeadlineAndConcurrentShutdown(t *testing.T) {
 	waitForConnections(t, s, adminConnections)
 	surplus := dialTest(t, f.dir, adminSocket)
 	defer surplus.Close()
-	if _, err := readFrame(surplus); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+	if _, err := unixwire.ReadFrame(surplus); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("surplus connection was not closed promptly: %v", err)
 	}
 	for _, conn := range stalled {
-		if _, err := readFrame(conn); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		if _, err := unixwire.ReadFrame(conn); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("slow request did not reach server deadline: %v", err)
 		}
 	}
@@ -399,7 +407,7 @@ func TestIPCConnectionCapDeadlineAndConcurrentShutdown(t *testing.T) {
 	if _, err := fmt.Fprintf(queued, "{\"version\":1,\"op\":\"enroll_resource\",\"resource\":\"too-late\",\"adapter_uid\":%d,\"watchdog_uid\":%d}\n", a, w); err != nil {
 		t.Fatal(err)
 	}
-	_, err := readFrame(queued)
+	_, err := unixwire.ReadFrame(queued)
 	<-s.request
 	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("queued request did not expire at server: %v", err)

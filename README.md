@@ -2,8 +2,8 @@
 
 Gosung is being developed as an independent security product. Neluk is its first
 integration ecosystem. Gosung owns policy enforcement, durable grants and
-sessions, clock integrity, the service safety interlock, and recovery. Gosung
-will also own authorization leases and independent watchdog enforcement.
+sessions, clock integrity, the service safety interlock, recovery, bounded
+authorization leases, and independent watchdog enforcement.
 Togal, Samaya, Melong, and Tsok are independent components. The current Go
 module has no dependency on those components, Teleport, Docker, Selkies, or a
 browser interface. Preserve source provenance and existing third-party license
@@ -11,8 +11,8 @@ notices. Proprietary distribution rights still require a separate provenance
 and licensing audit.
 
 The repository root executable runs the SQLite and YAML dependency smoke
-checks. The Linux service and administrator utility live in `cmd/gosung`
-and `cmd/gosungctl`.
+checks. The Linux service, administrator utility, and watchdog live in
+`cmd/gosung`, `cmd/gosungctl`, and `cmd/gosung-watchdog`.
 
 ## Offline verification
 
@@ -30,11 +30,13 @@ go test -race ./internal/lifecycle -run '^Test(SQLite|Service)?Concurrent' -coun
 go test -race ./internal/lifecycle -run '^TestServiceCrash' -count=10
 go test ./internal/lifecycle -run 'Schema.*Migration' -v
 go test -race ./internal/ipc -count=10
+go test -race ./internal/watchdog ./internal/lifecycle -run 'Watchdog|Gate|ConcurrentLease|LeaseGeneration' -count=10
 go test -cover ./...
 go vet ./...
 go run .
 go run ./cmd/gosung -h
 go run ./cmd/gosungctl -h
+go run ./cmd/gosung-watchdog -h
 gofmt -l cmd internal
 git diff --check
 ```
@@ -191,8 +193,8 @@ establish quiescence, a detected fault, or an uncertain storage operation
 prevents clean shutdown. `Close` releases ownership without certifying
 shutdown and leaves a running marker unsafe. The Unix server closes
 connections and waits for handlers to finish publication before the service
-enters `DRAINING`. Future leases must expire or be independently revoked
-before quiescence succeeds.
+enters `DRAINING`. Expiry bounds when a lease can authorize use. Confirmed
+workload quiescence requires independent evidence before `CLEAN`.
 
 A security-relevant storage error denies the request and latches the service
 in `LOCKED`. Gosung attempts to record a service fault and forfeit active
@@ -247,8 +249,9 @@ sudo caller attribution belongs in the system's sudo logs.
 Each connection carries one UTF-8 JSON request object terminated by LF, then
 one LF-terminated response. The server closes the connection after the exchange.
 Each frame has a 4,096-byte limit including LF. Connections have a
-five-second deadline, with separate limits of eight administrator and sixteen
-access connections. A request that expires before dispatch cannot mutate
+five-second server deadline, with separate limits of eight administrator
+and sixteen access connections. The watchdog's client timeout is at most the
+renewal interval. A request that expires before dispatch cannot mutate
 state. A durable transaction that already started can finish after the
 client's deadline. Check status or retry the same operation when the response
 is unavailable.
@@ -272,14 +275,16 @@ beginning with a letter or digit.
 | Admin | `revoke_session` | `member`, `resource`, `day` | `session` |
 | Access | `redeem`, `session_status`, `terminate` | `member`, `resource`, `day` | `session` |
 | Access | `admit` | `member`, `resource`, `day` | `admitted` boolean |
+| Access, watchdog only | `acquire_lease` | `member`, `resource`, `day`, `nonce` | `lease` |
+| Access, watchdog only | `renew_lease` | `member`, `resource`, `day`, `nonce`, `generation`, `session` | `lease` |
 
-A response contains `version` and `ok` along with the indicated success
-payload or an `error` code. Session responses use UTC timestamps and
-`remaining_ns`. An authorization-bearing response applies to the request's
-member, resource, and original reward deadline. A trusted adapter authenticates
-its member before sending the member identifier. The server verifies the
-adapter's resource binding and the member, resource, and date on the grant
-inside the same gated transaction.
+A response contains `version` and `ok` with the indicated success payload or
+an `error` code. Session responses use UTC timestamps and `remaining_ns`.
+A trusted adapter authenticates its member before sending the member identifier.
+The server verifies the adapter's resource binding and the grant scope inside
+the same gated transaction. The adapter responses retain their lifecycle
+meaning. Enforcement requires a validated `lease` payload through the
+watchdog's dedicated channel.
 
 ### Registry and administrator commands
 
@@ -288,7 +293,7 @@ UIDs. Both must differ from the daemon UID. A UID can serve only one of those
 roles across the registry. A resource
 has one immutable binding, and repeating the same enrollment is idempotent.
 Each enrollment commits with its audit row. Unknown resources are denied.
-The watchdog UID is reserved in the registry for the next milestone.
+Only the enrolled watchdog UID can acquire or renew a lease for the resource.
 
 Use `sudo gosungctl` with one of the following commands. Check the host clock
 before initialization or recovery. After any external access, also verify
@@ -310,13 +315,87 @@ audit kind. It has no Samaya integration. Revocation preserves the original
 deadline and consumed daily key and can safely remove access while locked.
 Access operations in `LOCKED` or `DRAINING` deny authorization.
 
-The server treats any positive access response it may have published as
-potentially usable by an external adapter. Socket closure and session
-termination do not establish that an external workload has stopped. In this
-phase such a run cannot certify `CLEAN` at shutdown. It requires trusted
-recovery on the next start. A serve-and-drain cycle without any positive
-publication can still certify clean shutdown under the existing clock and
-storage checks.
+## Watchdog leases and failure containment
+
+### Lease protocol
+
+The Linux daemon defaults to a maximum lease duration of five seconds and a
+renewal interval of two seconds. Its `-lease-duration` flag accepts 100 ms to
+5 s and `-lease-renewal` accepts 50 ms to 2 s. The interval must be shorter
+than the configured duration. A lease near the end of a session can be shorter
+than either setting. Timing is trusted daemon configuration.
+
+Only a watchdog authenticated through `SO_PEERCRED` can acquire or renew a
+lease for its enrolled resource. An adapter binds and redeems the member's
+grant first. Each lease decision checks the durable running marker, clock,
+registry, exact grant scope, original deadlines, and current session state
+inside the service boundary. Revocation denies subsequent renewals. A
+previously issued lease can remain usable until the watchdog receives denial
+or its local expiry is reached.
+
+The response binds the member, resource, policy day, immutable session
+fingerprint, watchdog UID, Linux boot ID, service generation, and request
+nonce. It gives the trusted issuance and expiration instants in elapsed
+nanoseconds since boot, both original session deadlines, and the renewal
+interval. The service starts a fresh random generation each time it reaches
+`READY`, including after recovery. The watchdog pins the first accepted
+generation and session and includes both in every renewal. Starting a new
+generation requires fresh trusted resource-side setup.
+
+A watchdog generates a fresh random 128-bit nonce for a single request on a
+single authenticated connection. A reply must match the outstanding nonce,
+scope, session and generation. Its issuance sample must fall within the local
+observation interval for the exchange. The watchdog starts counting the lease
+lifetime from the earliest trusted elapsed sample before sending the request,
+so request time and response latency consume the lease budget. The gate
+rejects expired, mismatched and out-of-order permits, and accepts each renewal
+only while the previous local permit is still usable.
+
+### Independent resource gate
+
+Run `gosung-watchdog` under the enrolled non-root watchdog UID. The trusted
+resource supervisor supplies `-member`, `-resource`, `-day`, and the
+dedicated anonymous pipe write descriptor through `-enforcement-fd`. Use
+`-server-uid` for a non-root daemon and `-socket-dir` for an alternate protected
+runtime directory. The watchdog has no database dependency or access path.
+It authenticates the daemon on every exchange. The daemon database and
+directory must remain inaccessible to the watchdog and the adapter identities.
+
+The supervisor runs the resource-side `watchdog.Gate` independently and owns
+the sole read side of the pipe. It must start with access disabled, use
+`Allowed` to check operations, and handle `Done` by revoking running work.
+It passes the only write end to the watchdog and closes any supervisor copies.
+The private inherited descriptor authenticates the watchdog to the gate.
+Keep the reader, writer, and both Linux time domains within the trusted
+host boundary. The watchdog and gate require the same boot and compatible
+`CLOCK_BOOTTIME` readings. The private channel assumes the integrity of its
+enrolled watchdog writer.
+
+Both processes have independent absolute `CLOCK_BOOTTIME` alarms, including
+time spent suspended. A realtime alarm protects the original wall deadline
+and reports discontinuous wall-clock changes. The watchdog uses a separate
+request worker, so a blocked Unix exchange cannot delay its local expiry.
+The gate detects EOF on watchdog exit and independently expires permits if
+the watchdog stops responding. Denial, an invalid reply, clock fault, expired
+permit or closed channel makes the gate terminal. A restarted watchdog needs
+a fresh pipe and gate from the trusted supervisor.
+
+These mechanisms provide a revocation signal and an authorization check to
+the resource owner. The resource integration must honor both. A compromised
+trusted writer, a hung resource supervisor, or a resource that caches
+authorization across expiry is outside the verified containment boundary.
+The isolated test resource responds by terminating its owned synthetic child.
+
+### Shutdown interlock
+
+The server tracks possible publication of both a legacy positive access
+response and a lease. Draining stops new requests and waits for socket
+handlers. A lease expiry, a revoked session, and a closed pipe can stop
+authorization. A real workload's termination requires separate evidence.
+The current server has no trusted workload completion channel. After any
+possible positive publication it refuses to commit `CLEAN`, preserves the
+unsafe state, and requires trusted recovery. A run with no positive
+publication may complete the existing clean shutdown checks.
 
 ## Durable clock security
 
@@ -422,7 +501,8 @@ journal mode, schema version, schema change counter, and policy identity.
 ### Migration and audit
 
 Opening schema versions 1 through 3 validates the prior schema, policy, and
-SQLite integrity before upgrading to version 4 in one transaction. The
+SQLite integrity before upgrading to version 4 in one transaction. Leases and
+service generations are volatile and use the existing version 4 schema. The
 version 3 upgrade adds empty registry and administrator audit tables
 without changing the service marker, clocks, rewards, or prior audits.
 A legacy resource needs explicit enrollment before adapter access.
@@ -457,12 +537,15 @@ rollback. Clock decisions reflect observations taken inside transactions.
 Tests use synthetic observations and temporary databases. The Linux provider
 test reads the host clocks and boot identifier. Subprocess tests use
 `SIGKILL` to verify kernel lock release and restart behavior after failed
-clock persistence and an interrupted recovery commit. Quiescence tests use
-an internal synthetic implementation. Physical power loss, hot-journal
-timing, physical storage failure, live workload termination, host suspend and
-reboot, extended NTP behavior, and network filesystems remain unverified.
+clock persistence and an interrupted recovery commit. Separate isolated
+controller, watchdog and workload subprocesses exercise `SIGKILL`,
+`SIGSTOP`, and explicit session revocation with temporary sockets and
+databases. Test logs report observed fault-to-termination timing with
+shorter synthetic lease settings. Linux timers bound authorization validity.
+Delivery and workload termination also depend on operating-system scheduling
+and enforcement by the resource owner.
 
-The next milestone adds short-lived authorization leases, renewal limits,
-and independent watchdog enforcement. The current tests verify Unix peer
-authentication, resource binding, and lifecycle decisions on temporary
-sockets. Live adapter deployment and workload enforcement remain future work.
+Physical power loss, hot-journal timing, physical storage failure, real host
+suspend and reboot, extended NTP behavior, and network filesystems remain
+unverified. Production resource integration and workload termination remain
+future work.

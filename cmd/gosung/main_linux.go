@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gosung/internal/ipc"
+	"gosung/internal/lease"
 	"gosung/internal/lifecycle"
 	"gosung/internal/policy"
 )
@@ -20,19 +21,22 @@ func main() {
 	policyPath := flag.String("policy", "", "path to the policy YAML file")
 	directory := flag.String("socket-dir", ipc.DefaultDirectory, "protected Unix socket directory")
 	gid := flag.Uint64("access-gid", uint64(^uint32(0)), "numeric group ID for the access socket")
+	duration := flag.Duration("lease-duration", lease.MaxDuration, "maximum authorization lease lifetime")
+	renewal := flag.Duration("lease-renewal", lease.MaxRenewal, "watchdog renewal interval")
 	provision := flag.Bool("provision", false, "explicitly create a new database and start locked")
 	flag.Parse()
-	if *db == "" || *policyPath == "" || *gid >= uint64(^uint32(0)) || flag.NArg() != 0 {
+	timing := lease.Timing{Duration: *duration, Renewal: *renewal}
+	if !timing.Valid() || *db == "" || *policyPath == "" || *gid >= uint64(^uint32(0)) || flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := serve(*db, *policyPath, *directory, uint32(*gid), *provision); err != nil {
+	if err := serve(*db, *policyPath, *directory, uint32(*gid), *provision, timing); err != nil {
 		fmt.Fprintln(os.Stderr, "gosung:", err)
 		os.Exit(1)
 	}
 }
 
-func serve(dbPath, policyPath, directory string, gid uint32, provision bool) error {
+func serve(dbPath, policyPath, directory string, gid uint32, provision bool, timing lease.Timing) error {
 	data, err := os.ReadFile(policyPath)
 	if err != nil {
 		return err
@@ -54,7 +58,7 @@ func serve(dbPath, policyPath, directory string, gid uint32, provision bool) err
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gosung startup locked:", err)
 	}
-	server, err := ipc.Listen(service, directory, gid)
+	server, err := ipc.ListenWithTiming(service, directory, gid, timing)
 	if err != nil {
 		return errors.Join(err, service.Close())
 	}

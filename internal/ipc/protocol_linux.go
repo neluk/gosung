@@ -1,27 +1,23 @@
 package ipc
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	"gosung/internal/lease"
+	"gosung/internal/leaseipc"
 	"gosung/internal/lifecycle"
 	"gosung/internal/policy"
+	"gosung/internal/unixwire"
 )
 
 const (
-	Version          = 1
-	MaxFrameBytes    = 4096
-	DefaultDirectory = "/run/gosung"
+	Version          = unixwire.Version
+	MaxFrameBytes    = unixwire.MaxFrameBytes
+	DefaultDirectory = unixwire.DefaultDirectory
 	adminSocket      = "admin.sock"
-	accessSocket     = "access.sock"
-	requestTimeout   = 5 * time.Second
+	accessSocket     = leaseipc.AccessSocket
+	requestTimeout   = unixwire.RequestTimeout
 )
 
 type Operation string
@@ -38,6 +34,8 @@ const (
 	Admit           Operation = "admit"
 	SessionStatus   Operation = "session_status"
 	Terminate       Operation = "terminate"
+	AcquireLease    Operation = "acquire_lease"
+	RenewLease      Operation = "renew_lease"
 )
 
 type Request struct {
@@ -48,6 +46,9 @@ type Request struct {
 	Day         string    `json:"day,omitempty"`
 	AdapterUID  *uint32   `json:"adapter_uid,omitempty"`
 	WatchdogUID *uint32   `json:"watchdog_uid,omitempty"`
+	Nonce       string    `json:"nonce,omitempty"`
+	Generation  string    `json:"generation,omitempty"`
+	Session     string    `json:"session,omitempty"`
 }
 
 type Grant struct {
@@ -72,6 +73,7 @@ type Response struct {
 	Resource *lifecycle.Resource    `json:"resource,omitempty"`
 	Grant    *Grant                 `json:"grant,omitempty"`
 	Session  *Session               `json:"session,omitempty"`
+	Lease    *lease.Grant           `json:"lease,omitempty"`
 	Admitted *bool                  `json:"admitted,omitempty"`
 }
 
@@ -92,64 +94,9 @@ const (
 	unavailable        = "unavailable"
 )
 
-var errFrameTooLarge = errors.New("IPC frame exceeds the size limit")
-
-func readFrame(r io.Reader) ([]byte, error) {
-	frame, err := bufio.NewReaderSize(r, MaxFrameBytes).ReadSlice('\n')
-	if errors.Is(err, bufio.ErrBufferFull) {
-		return nil, errFrameTooLarge
-	}
-	return frame, err
-}
-
-func encodeFrame(value any) ([]byte, error) {
-	out, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	if len(out) >= MaxFrameBytes {
-		return nil, errFrameTooLarge
-	}
-	return append(out, '\n'), nil
-}
-
-// object decodes an exact-key JSON object. The default struct decoder accepts
-// case-insensitive keys and last-wins duplicates, which are ambiguous on a wire.
-func object(frame []byte) (map[string]json.RawMessage, bool) {
-	if !utf8.Valid(frame) {
-		return nil, false
-	}
-	d := json.NewDecoder(bytes.NewReader(frame))
-	start, err := d.Token()
-	if err != nil || start != json.Delim('{') {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	for d.More() {
-		token, err := d.Token()
-		key, ok := token.(string)
-		if err != nil || !ok {
-			return nil, false
-		}
-		if _, duplicate := fields[key]; duplicate {
-			return nil, false
-		}
-		var value json.RawMessage
-		if err := d.Decode(&value); err != nil || bytes.Equal(value, []byte("null")) {
-			return nil, false
-		}
-		fields[key] = value
-	}
-	if _, err := d.Token(); err != nil {
-		return nil, false
-	}
-	_, err = d.Token()
-	return fields, errors.Is(err, io.EOF)
-}
-
 func parseRequest(frame []byte, socket endpoint) (Request, string) {
 	var request Request
-	fields, ok := object(frame)
+	fields, ok := unixwire.Object(frame)
 	if !ok || json.Unmarshal(fields["version"], &request.Version) != nil {
 		return Request{}, invalidRequest
 	}
@@ -174,6 +121,10 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 		allowed, expected = admin, []string{"member", "resource", "day"}
 	case Redeem, Admit, SessionStatus, Terminate:
 		allowed, expected = access, []string{"member", "resource", "day"}
+	case AcquireLease:
+		allowed, expected = access, []string{"member", "resource", "day", "nonce"}
+	case RenewLease:
+		allowed, expected = access, []string{"member", "resource", "day", "nonce", "generation", "session"}
 	default:
 		return Request{}, unknownOperation
 	}
@@ -194,7 +145,7 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 	for _, key := range expected {
 		switch key {
 		case "member":
-			if !validIdentity(request.Member) {
+			if !lease.ValidMember(request.Member) {
 				return Request{}, invalidRequest
 			}
 		case "resource":
@@ -202,9 +153,14 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 			// predates the registry's restricted identifier syntax.
 			valid := lifecycle.ValidResourceID(request.Resource)
 			if request.Operation == RevokeSession {
-				valid = validIdentity(request.Resource)
+				valid = lease.ValidMember(request.Resource)
 			}
 			if !valid {
+				return Request{}, invalidRequest
+			}
+		case "nonce", "generation", "session":
+			var token string
+			if json.Unmarshal(fields[key], &token) != nil || !lease.ValidToken(token) {
 				return Request{}, invalidRequest
 			}
 		case "day":
@@ -222,16 +178,11 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 	return request, ""
 }
 
-func validIdentity(value string) bool {
-	if len(value) == 0 || len(value) > 128 || strings.TrimSpace(value) != value {
-		return false
+func (r Request) leaseRequest() lease.Request {
+	return lease.Request{
+		Scope: lease.Scope{Member: r.Member, Resource: r.Resource, Day: r.Day},
+		Nonce: r.Nonce, Generation: r.Generation, Session: r.Session,
 	}
-	for _, c := range value {
-		if unicode.IsControl(c) || c == utf8.RuneError {
-			return false
-		}
-	}
-	return true
 }
 
 func parseDay(value string) (policy.Date, bool) {

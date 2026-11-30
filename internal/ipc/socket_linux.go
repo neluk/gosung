@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"gosung/internal/unixwire"
 )
 
 type socket struct {
@@ -16,48 +18,12 @@ type socket struct {
 	info os.FileInfo
 }
 
-func peerUID(conn *net.UnixConn) (uint32, error) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return 0, err
-	}
-	var credentials *syscall.Ucred
-	var failure error
-	err = raw.Control(func(fd uintptr) {
-		credentials, failure = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	})
-	if err != nil || failure != nil {
-		return 0, errors.Join(err, failure)
-	}
-	if credentials == nil || credentials.Pid <= 0 || credentials.Uid == ^uint32(0) {
-		return 0, errors.New("invalid Unix peer credentials")
-	}
-	return credentials.Uid, nil
-}
-
-func uidGID(info os.FileInfo) (uint32, uint32) {
-	stat := info.Sys().(*syscall.Stat_t)
-	return stat.Uid, stat.Gid
-}
-
-func protectedDirectory(dir string, owner uint32) (os.FileInfo, error) {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	uid, _ := uidGID(info)
-	if !info.IsDir() || uid != owner || info.Mode().Perm()&0027 != 0 || info.Mode().Perm()&0700 != 0700 {
-		return nil, errors.New("runtime directory must be owned by gosung, owner-accessible and protected from other writers")
-	}
-	return info, nil
-}
-
 func lockDirectory(path string, accessGID uint32) (*os.File, error) {
-	expected, err := protectedDirectory(path, uint32(os.Geteuid()))
+	expected, err := unixwire.ProtectedDirectory(path, uint32(os.Geteuid()))
 	if err != nil {
 		return nil, err
 	}
-	_, gid := uidGID(expected)
+	_, gid := unixwire.UIDGID(expected)
 	if gid != accessGID || expected.Mode().Perm()&0010 == 0 {
 		return nil, errors.New("runtime directory must grant search permission to the configured access group")
 	}
@@ -87,7 +53,7 @@ func clearStaleSocket(path string, mode os.FileMode, gid uint32) error {
 	if err != nil {
 		return err
 	}
-	uid, actualGID := uidGID(info)
+	uid, actualGID := unixwire.UIDGID(info)
 	if info.Mode()&os.ModeSocket == 0 || uid != uint32(os.Geteuid()) || actualGID != gid || info.Mode().Perm() != mode {
 		return fmt.Errorf("refuse to replace unexpected socket path %q", path)
 	}
@@ -151,7 +117,7 @@ func prepareSocket(path string, mode os.FileMode, gid uint32) (os.FileInfo, erro
 	if err != nil {
 		return nil, err
 	}
-	_, currentGID := uidGID(info)
+	_, currentGID := unixwire.UIDGID(info)
 	if currentGID != gid {
 		if err := os.Chown(path, -1, int(gid)); err != nil {
 			return nil, err
