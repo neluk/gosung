@@ -36,6 +36,10 @@ func (s *DurableStore) Close() error {
 
 // IssueEligible records eligibility supplied by trusted internal code.
 func (s *DurableStore) IssueEligible(member, resource string) (GrantID, error) {
+	return s.issueEligible(member, resource, nil)
+}
+
+func (s *DurableStore) issueEligible(member, resource string, simulatedBy *uint32) (GrantID, error) {
 	if !validIdentities(member, resource) {
 		return GrantID{}, ErrInvalidInput
 	}
@@ -44,9 +48,17 @@ func (s *DurableStore) IssueEligible(member, resource string) (GrantID, error) {
 	}
 	var id GrantID
 	err := s.sqlite.withAccessClock(func(tx *sql.Tx, sample clockView) (error, error) {
+		if simulatedBy != nil {
+			if decision, failure := checkResource(tx, resource, nil); decision != nil || failure != nil {
+				return decision, failure
+			}
+		}
 		var decision error
 		op := grantTransaction{tx: tx, store: s}
 		id, decision = issue(s.policy, op.update, member, resource, sample.Wall, &sample)
+		if simulatedBy != nil && decision == nil && op.failure == nil {
+			return nil, auditGrantAction(tx, "simulated_issue", *simulatedBy, id)
+		}
 		return decision, op.failure
 	})
 	if err != nil {
@@ -131,11 +143,20 @@ func (s *DurableStore) validateScope(id GrantID, member, resource string) error 
 }
 
 func (s *DurableStore) access(id GrantID, member, resource string, start bool, action grantAction) (Status, error) {
+	return s.accessAs(id, member, resource, start, action, nil)
+}
+
+func (s *DurableStore) accessAs(id GrantID, member, resource string, start bool, action grantAction, adapter *uint32) (Status, error) {
 	if err := s.validateScope(id, member, resource); err != nil {
 		return Status{}, err
 	}
 	var status Status
 	err := s.sqlite.withAccessClock(func(tx *sql.Tx, sample clockView) (error, error) {
+		if adapter != nil {
+			if decision, failure := checkResource(tx, resource, adapter); decision != nil || failure != nil {
+				return decision, failure
+			}
+		}
 		apply := action
 		if start {
 			apply = redeem(s.policy, &sample)

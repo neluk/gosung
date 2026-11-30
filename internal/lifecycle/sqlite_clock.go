@@ -101,10 +101,10 @@ func releaseClockGuard(entry *clockGuard) {
 // ClockStatus reports the persisted clock authorization state. Pending
 // indicates that a fault was detected but could not yet be committed.
 type ClockStatus struct {
-	Initialized bool
-	Locked      bool
-	Pending     bool
-	FaultReason string
+	Initialized bool   `json:"initialized"`
+	Locked      bool   `json:"locked"`
+	Pending     bool   `json:"pending"`
+	FaultReason string `json:"fault_reason,omitempty"`
 }
 
 func (s *DurableStore) ClockStatus() (ClockStatus, error) {

@@ -1,6 +1,6 @@
 package lifecycle
 
-const lifecycleSchemaVersion = 3
+const lifecycleSchemaVersion = 4
 
 // Schema 1 definitions are frozen for exact validation before migration.
 const policyTable = `CREATE TABLE lifecycle_policy (
@@ -252,6 +252,8 @@ var lifecycleSchemaV2 = append([]string{
 	policyTable, grantsTable, eventsTable, clockEventsTable, clockStateTable,
 }, lifecycleGrantTriggers...)
 
-var lifecycleSchema = append([]string{
+var lifecycleSchemaV3 = append([]string{
 	policyTable, grantsTableV3, eventsTableV3, clockEventsTable, clockStateTable, serviceEventsTable, serviceSafetyTable,
 }, lifecycleGrantTriggers...)
+
+var lifecycleSchema = append(append([]string{}, lifecycleSchemaV3...), registrySchema...)

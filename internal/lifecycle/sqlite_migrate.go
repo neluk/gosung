@@ -58,6 +58,10 @@ func migrateSQLiteV2(tx *sql.Tx) error {
 	return initializeSafety(tx, safetyMigrated)
 }
 
+func migrateSQLiteV3(tx *sql.Tx) error {
+	return execSchema(tx, registrySchema)
+}
+
 func execSchema(tx *sql.Tx, groups ...[]string) error {
 	for _, statements := range groups {
 		for _, statement := range statements {

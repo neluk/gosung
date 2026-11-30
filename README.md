@@ -10,7 +10,9 @@ browser interface. Preserve source provenance and existing third-party license
 notices. Proprietary distribution rights still require a separate provenance
 and licensing audit.
 
-The executable runs the SQLite and YAML dependency smoke checks.
+The repository root executable runs the SQLite and YAML dependency smoke
+checks. The Linux service and administrator utility live in `cmd/gosung`
+and `cmd/gosungctl`.
 
 ## Offline verification
 
@@ -27,17 +29,22 @@ go test -race ./...
 go test -race ./internal/lifecycle -run '^Test(SQLite|Service)?Concurrent' -count=100
 go test -race ./internal/lifecycle -run '^TestServiceCrash' -count=10
 go test ./internal/lifecycle -run 'Schema.*Migration' -v
+go test -race ./internal/ipc -count=10
 go test -cover ./...
 go vet ./...
 go run .
-gofmt -l internal/policy internal/lifecycle internal/clock
+go run ./cmd/gosung -h
+go run ./cmd/gosungctl -h
+gofmt -l cmd internal
 git diff --check
 ```
 
 The `gofmt` command should print no paths. For new files that are still untracked,
 run `git diff --no-index --check /dev/null <path>` for each file. A clean check
 prints no diagnostics. Git can return status 1 because the file differs from
-`/dev/null`.
+`/dev/null`. IPC integration tests need permission to bind and connect to Unix
+sockets in temporary directories. They use the test process's Linux identity
+and synthetic clocks.
 
 ## Policy configuration
 
@@ -101,10 +108,9 @@ deterministic in-memory store with trusted time inputs. `lifecycle.OpenSQLite`
 provides the durable store with native clock sampling. Durable issuance,
 redemption, status, admission, and termination take no timestamp argument.
 `OpenSQLiteWithClock` accepts a trusted in-process source for deterministic tests.
-These lower-level APIs are for core implementation and tests. Future service
-handlers must use the gated methods of `lifecycle.Service`. They must keep
-`CreateService`, `Recover`, and other administrative methods on the trusted
-hosting side of that boundary. `Inspect` is a diagnostic snapshot with zero
+These lower-level APIs are for core implementation and tests. Unix request
+handlers use the gated methods of `lifecycle.Service`. The authenticated
+administrator socket mediates trusted administrative operations. `Inspect` is a diagnostic snapshot with zero
 remaining authorization time.
 
 ## Service safety interlock
@@ -183,9 +189,10 @@ and commits `CLEAN` as its final durable safety transition. Recording `CLEAN`
 preserves valid reward entitlements for a later same-boot start. Failure to
 establish quiescence, a detected fault, or an uncertain storage operation
 prevents clean shutdown. `Close` releases ownership without certifying
-shutdown and leaves a running marker unsafe. Future request handlers must
-include publication of an authorization in the drain contract. Future leases
-must expire or be independently revoked before quiescence succeeds.
+shutdown and leaves a running marker unsafe. The Unix server closes
+connections and waits for handlers to finish publication before the service
+enters `DRAINING`. Future leases must expire or be independently revoked
+before quiescence succeeds.
 
 A security-relevant storage error denies the request and latches the service
 in `LOCKED`. Gosung attempts to record a service fault and forfeit active
@@ -205,6 +212,111 @@ clock fault. The recovery audit, any new clock baseline, and the verified
 interrupted recovery leaves an unsafe marker and requires another trusted
 recovery attempt. An administrator cannot recover a missing or invalid marker
 through this API.
+
+## Protected Linux IPC
+
+`gosung` serves `/run/gosung/admin.sock` and `/run/gosung/access.sock`.
+It opens an existing database by default. Its `-provision` flag explicitly
+creates a new database that starts locked. Flags `-db`, `-policy`, and
+`-access-gid` select the state file, policy YAML, and numeric access group.
+`-socket-dir` supplies an alternate protected directory, such as in tests.
+
+The runtime directory must already exist, belong to the daemon UID, and
+grant the configured group search permission. Mode `0750` is suitable.
+Use protected ancestors and separate runtime and database directories.
+The runtime directory lock prevents competing listeners from replacing
+one another's paths. The daemon sets socket ownership and permissions
+before publishing each pathname. It reclaims a stale socket only when
+its metadata matches and a local connection confirms it is no longer
+listening.
+
+| Socket | Mode | Kernel identity check |
+| --- | --- | --- |
+| `admin.sock` | `0600` | Only UID 0, typically a sudo-launched `gosungctl`. |
+| `access.sock` | `0660` | The non-root UID must match the adapter bound to the requested resource. The access group controls filesystem reachability. |
+
+Both endpoints obtain the connecting UID using Linux `SO_PEERCRED`.
+`gosungctl` also verifies the daemon's kernel UID before sending a request.
+It expects UID 0 by default. Use its `-server-uid` option when the daemon
+runs as a dedicated non-root UID. The audit records the verified UID of the
+connecting administrator. A sudo-launched process presents UID 0. Individual
+sudo caller attribution belongs in the system's sudo logs.
+
+### JSON v1
+
+Each connection carries one UTF-8 JSON request object terminated by LF, then
+one LF-terminated response. The server closes the connection after the exchange.
+Each frame has a 4,096-byte limit including LF. Connections have a
+five-second deadline, with separate limits of eight administrator and sixteen
+access connections. A request that expires before dispatch cannot mutate
+state. A durable transaction that already started can finish after the
+client's deadline. Check status or retry the same operation when the response
+is unavailable.
+
+All requests require the exact fields `version` (integer `1`) and `op`.
+The table lists the additional required fields. Field names are case-sensitive.
+Unknown and duplicate fields, null values, invalid types, and unsupported
+versions or operations are rejected. A `day` value is the policy-local
+grant key in `YYYY-MM-DD` form. Gosung samples authorization time internally.
+Member identifiers are limited to 128 UTF-8 bytes. Resource identifiers use
+up to 128 ASCII letters, digits, periods, underscores, colons, or hyphens,
+beginning with a letter or digit.
+
+| Socket | Operation | Additional request fields | Success payload |
+| --- | --- | --- | --- |
+| Admin | `service_status` | None | `service` |
+| Admin | `initialize`, `recover` | None | None |
+| Admin | `issue_simulated` | `member`, `resource` | `grant` |
+| Admin | `enroll_resource` | `resource`, `adapter_uid`, `watchdog_uid` | `resource` |
+| Admin | `inspect_resource` | `resource` | `resource` |
+| Admin | `revoke_session` | `member`, `resource`, `day` | `session` |
+| Access | `redeem`, `session_status`, `terminate` | `member`, `resource`, `day` | `session` |
+| Access | `admit` | `member`, `resource`, `day` | `admitted` boolean |
+
+A response contains `version` and `ok` along with the indicated success
+payload or an `error` code. Session responses use UTC timestamps and
+`remaining_ns`. An authorization-bearing response applies to the request's
+member, resource, and original reward deadline. A trusted adapter authenticates
+its member before sending the member identifier. The server verifies the
+adapter's resource binding and the member, resource, and date on the grant
+inside the same gated transaction.
+
+### Registry and administrator commands
+
+Resources are enrolled explicitly with distinct non-root adapter and watchdog
+UIDs. Both must differ from the daemon UID. A UID can serve only one of those
+roles across the registry. A resource
+has one immutable binding, and repeating the same enrollment is idempotent.
+Each enrollment commits with its audit row. Unknown resources are denied.
+The watchdog UID is reserved in the registry for the next milestone.
+
+Use `sudo gosungctl` with one of the following commands. Check the host clock
+before initialization or recovery. After any external access, also verify
+that outstanding workloads are contained before recovering authorization.
+
+| Command | Action |
+| --- | --- |
+| `status` | Show in-process state, durable marker, and clock fault status. |
+| `initialize` | Initialize an uninitialized service. |
+| `recover` | Require trusted recovery after a fault or unsafe run. |
+| `enroll RESOURCE ADAPTER_UID WATCHDOG_UID` | Enroll a resource and its Unix identity bindings. |
+| `resource RESOURCE` | Inspect one enrollment. |
+| `issue-simulated MEMBER RESOURCE` | Issue simulated eligibility for an enrolled resource. |
+| `revoke MEMBER RESOURCE YYYY-MM-DD` | Forfeit an active session or confirm a terminal session. |
+
+Initialization, recovery, simulation, enrollment, and revocation have
+durable administrator audit events. Simulation uses its own operation and
+audit kind. It has no Samaya integration. Revocation preserves the original
+deadline and consumed daily key and can safely remove access while locked.
+Access operations in `LOCKED` or `DRAINING` deny authorization.
+
+The server treats any positive access response it may have published as
+potentially usable by an external adapter. Socket closure and session
+termination do not establish that an external workload has stopped. In this
+phase such a run cannot certify `CLEAN` at shutdown. It requires trusted
+recovery on the next start. A serve-and-drain cycle without any positive
+publication can still certify clean shutdown under the existing clock and
+storage checks.
 
 ## Durable clock security
 
@@ -273,7 +385,7 @@ policy-local day and cutoff.
 
 ## SQLite storage
 
-Explicit provisioning initializes schema version 3, the policy metadata, and
+Explicit provisioning initializes schema version 4, the policy metadata, and
 the initial clock and service state in one transaction. An existing file
 must have a supported `PRAGMA user_version`, matching schema definitions,
 and the configured policy identity. Opening runs SQLite integrity and
@@ -309,16 +421,17 @@ journal mode, schema version, schema change counter, and policy identity.
 
 ### Migration and audit
 
-Opening schema version 1 or 2 validates the prior schema, policy, and SQLite
-integrity. Both paths upgrade to schema version 3 in one transaction.
-Version 1 active rewards lacked boot-bound elapsed limits and are forfeited
-with the existing migration cause. Version 2 active rewards lack a verified
-service shutdown history and are forfeited with the service safety cause.
-Migrations preserve grant identity, daily uniqueness, original wall and
+Opening schema versions 1 through 3 validates the prior schema, policy, and
+SQLite integrity before upgrading to version 4 in one transaction. The
+version 3 upgrade adds empty registry and administrator audit tables
+without changing the service marker, clocks, rewards, or prior audits.
+A legacy resource needs explicit enrollment before adapter access.
+Migrations from versions 1 and 2 preserve the earlier conservative
+forfeiture rules for unverifiable active rewards and introduce an
+`UNINITIALIZED` marker. Grant identity, daily uniqueness, original wall and
 stored elapsed deadlines, terminal session states, unredeemed grants, clock
-baselines and faults, and existing audit history. The new service starts
-`UNINITIALIZED` and still requires trusted administration. A failed migration
-rolls back to the original version.
+baselines and faults, and existing audit history are preserved. A failed
+migration rolls back to the original version.
 
 Lifecycle triggers append events for issuance, redemption, grant expiry,
 session expiry, and forfeiture. Clock events record baseline migration,
@@ -349,7 +462,7 @@ an internal synthetic implementation. Physical power loss, hot-journal
 timing, physical storage failure, live workload termination, host suspend and
 reboot, extended NTP behavior, and network filesystems remain unverified.
 
-The next milestone adds protected local administration and `gosungctl`, with
-Linux peer-credential checks and a bounded, versioned protocol. Resource
-enrollment, independent watchdogs, lease issuance and renewal, and live
-enforcement remain follow-on work.
+The next milestone adds short-lived authorization leases, renewal limits,
+and independent watchdog enforcement. The current tests verify Unix peer
+authentication, resource binding, and lifecycle decisions on temporary
+sockets. Live adapter deployment and workload enforcement remain future work.

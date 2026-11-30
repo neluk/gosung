@@ -92,18 +92,7 @@ func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*Du
 func openSQLiteFile(absolute string, file os.FileInfo, identity string, p policy.Policy, source clock.Source,
 	created, serviceOwned bool,
 ) (*DurableStore, error) {
-	uri := url.URL{Scheme: "file", Path: absolute}
-	uri.RawQuery = url.Values{
-		"mode":                      {"rw"},
-		"cache":                     {"private"},
-		"_busy_timeout":             {fmt.Sprint(sqliteBusyMillis)},
-		"_foreign_keys":             {"on"},
-		"_ignore_check_constraints": {"off"},
-		"_recursive_triggers":       {"on"},
-		"_synchronous":              {"EXTRA"},
-		"_txlock":                   {"immediate"},
-	}.Encode()
-	db, err := sql.Open("sqlite3", uri.String())
+	db, err := sql.Open("sqlite3", sqliteURI(absolute))
 	if err != nil {
 		return nil, fmt.Errorf("%w: open SQLite: %w", ErrStorage, err)
 	}
@@ -116,6 +105,21 @@ func openSQLiteFile(absolute string, file os.FileInfo, identity string, p policy
 	}
 	storage.guard = acquireClockGuard(file)
 	return &DurableStore{policy: p, sqlite: storage}, nil
+}
+
+func sqliteURI(absolute string) string {
+	uri := url.URL{Scheme: "file", Path: absolute}
+	uri.RawQuery = url.Values{
+		"mode":                      {"rw"},
+		"cache":                     {"private"},
+		"_busy_timeout":             {fmt.Sprint(sqliteBusyMillis)},
+		"_foreign_keys":             {"on"},
+		"_ignore_check_constraints": {"off"},
+		"_recursive_triggers":       {"on"},
+		"_synchronous":              {"EXTRA"},
+		"_txlock":                   {"immediate"},
+	}.Encode()
+	return uri.String()
 }
 
 func (s *sqliteStore) initialize(created bool) error {
@@ -146,11 +150,8 @@ func (s *sqliteStore) initialize(created bool) error {
 		if err := initializeSafety(tx, safetyCreated); err != nil {
 			return err
 		}
-	case version == 1 || version == 2:
-		priorSchema := lifecycleSchemaV2
-		if version == 1 {
-			priorSchema = lifecycleSchemaV1
-		}
+	case version >= 1 && version < lifecycleSchemaVersion:
+		priorSchema := [][]string{lifecycleSchemaV1, lifecycleSchemaV2, lifecycleSchemaV3}[version-1]
 		if err := verifyLifecycleSchema(tx, priorSchema); err != nil {
 			return err
 		}
@@ -165,7 +166,12 @@ func (s *sqliteStore) initialize(created bool) error {
 				return err
 			}
 		}
-		if err := migrateSQLiteV2(tx); err != nil {
+		if version <= 2 {
+			if err := migrateSQLiteV2(tx); err != nil {
+				return err
+			}
+		}
+		if err := migrateSQLiteV3(tx); err != nil {
 			return err
 		}
 	case version != lifecycleSchemaVersion:

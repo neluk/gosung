@@ -64,13 +64,19 @@ type Service struct {
 // non-nil service with an error is LOCKED and retains ownership for diagnostics
 // and explicit recovery. The caller owns that handle and must close it.
 func OpenService(path string, p policy.Policy) (*Service, error) {
-	return openService(path, p, clock.Native{}, false)
+	return OpenServiceWithClock(path, p, clock.Native{}, false)
 }
 
 // CreateService explicitly provisions a new database. Successful provisioning
 // returns a LOCKED service. Trusted Recover is required to initialize it.
 func CreateService(path string, p policy.Policy) (*Service, error) {
-	return openService(path, p, clock.Native{}, true)
+	return OpenServiceWithClock(path, p, clock.Native{}, true)
+}
+
+// OpenServiceWithClock accepts a trusted in-process clock for embedding and
+// deterministic integration tests. Provision explicitly to create the database.
+func OpenServiceWithClock(path string, p policy.Policy, source clock.Source, provision bool) (*Service, error) {
+	return openService(path, p, source, provision)
 }
 
 func openService(path string, p policy.Policy, source clock.Source, create bool) (*Service, error) {
@@ -160,7 +166,7 @@ func (s *Service) start() error {
 		if err != nil {
 			return s.handleFailure(err)
 		}
-		return s.activate(pending, safetyStarted, marker.boot)
+		return s.activate(pending, safetyStarted, marker.boot, nil)
 	}
 	faultEvent := safetyUnsafeRestart
 	if marker.state != safetyRunning {
@@ -213,6 +219,20 @@ func (s *Service) reserveStartup(clean safetyMarker) (safetyMarker, error) {
 // Recover initializes an uninitialized service or explicitly recovers a
 // faulted service. It must be called through trusted administration.
 func (s *Service) Recover() error {
+	return s.recover(nil, "")
+}
+
+// InitializeBy and RecoverBy are for the authenticated administrator transport.
+// The caller supplies the UID verified by the kernel.
+func (s *Service) InitializeBy(uid uint32) error {
+	return s.recover(&uid, safetyInitialized)
+}
+
+func (s *Service) RecoverBy(uid uint32) error {
+	return s.recover(&uid, safetyRecovered)
+}
+
+func (s *Service) recover(actor *uint32, requested safetyEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.shuttingDown || s.State() != ServiceLocked {
@@ -221,6 +241,13 @@ func (s *Service) Recover() error {
 	marker, err := s.safetyMarker()
 	if err != nil {
 		return s.lockAfterFailure(err, safetyStorageFailure)
+	}
+	event := safetyRecovered
+	if marker.state == safetyUninitialized {
+		event = safetyInitialized
+	}
+	if requested != "" && requested != event {
+		return ErrDenied
 	}
 	// A previous failure may have prevented the durable fault transition.
 	if marker.state == safetyRunning || marker.state == safetyClean {
@@ -232,15 +259,11 @@ func (s *Service) Recover() error {
 			return s.lockAfterFailure(err, safetyStorageFailure)
 		}
 	}
-	event := safetyRecovered
-	if marker.state == safetyUninitialized {
-		event = safetyInitialized
-	}
-	return s.activate(marker, event, "")
+	return s.activate(marker, event, "", actor)
 }
 
-func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string) error {
-	running, err := s.clockTransition(marker, event, boot)
+func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string, actor *uint32) error {
+	running, err := s.clockTransition(marker, event, boot, actor)
 	if err == nil {
 		err = s.verifyOwnership()
 	}
@@ -252,7 +275,7 @@ func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string) 
 	return nil
 }
 
-func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot string) (safetyMarker, error) {
+func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot string, actor *uint32) (safetyMarker, error) {
 	var next safetyMarker
 	recoverClock := event == safetyInitialized || event == safetyRecovered
 	err := s.store.sqlite.withClockPrepared(recoverClock, func(tx *sql.Tx) error {
@@ -262,6 +285,9 @@ func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot s
 		}
 		if current != marker {
 			return errSafetyState
+		}
+		if err := verifyRegistry(tx); err != nil {
+			return err
 		}
 		if recoverClock || event == safetyShutdown {
 			if err := verifySQLiteIntegrity(tx); err != nil {
@@ -290,6 +316,9 @@ func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot s
 		}
 		var err error
 		next, err = transitionSafety(tx, marker, event, &sample)
+		if err == nil && actor != nil {
+			_, err = tx.Exec("INSERT INTO admin_events (kind, actor_uid, service_event_id) VALUES (?, ?, ?)", event, *actor, next.event)
+		}
 		return nil, err
 	})
 	return next, err
@@ -469,7 +498,7 @@ func (s *Service) Shutdown(ctx context.Context, quiescer AuthorizationQuiescer) 
 		return s.handleFailure(err)
 	}
 	marker := s.store.sqlite.running
-	_, err = s.clockTransition(marker, safetyShutdown, marker.boot)
+	_, err = s.clockTransition(marker, safetyShutdown, marker.boot, nil)
 	if err != nil {
 		return s.handleFailure(err)
 	}
