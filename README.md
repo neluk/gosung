@@ -4,15 +4,17 @@ Gosung is being developed as an independent security product. Neluk is its first
 integration ecosystem. Gosung owns policy enforcement, durable grants and
 sessions, clock integrity, the service safety interlock, recovery, bounded
 authorization leases, and independent watchdog enforcement.
-Togal, Samaya, Melong, and Tsok are independent components. The current Go
-module has no dependency on those components, Teleport, Docker, Selkies, or a
-browser interface. Preserve source provenance and existing third-party license
+Togal, Samaya, Melong, and Tsok are independent components. Gosung's service,
+policy and watchdog have no dependency on those components, Teleport, Docker,
+or Selkies. The disposable Chrome adapter and its live harness sit at the
+resource boundary. Preserve source provenance and existing third-party license
 notices. Proprietary distribution rights still require a separate provenance
 and licensing audit.
 
 The repository root executable runs the SQLite and YAML dependency smoke
 checks. The Linux service, administrator utility, and watchdog live in
-`cmd/gosung`, `cmd/gosungctl`, and `cmd/gosung-watchdog`.
+`cmd/gosung`, `cmd/gosungctl`, and `cmd/gosung-watchdog`. The disposable Chrome
+supervisor lives in `cmd/gosung-chrome`.
 
 ## Offline verification
 
@@ -37,7 +39,8 @@ go run .
 go run ./cmd/gosung -h
 go run ./cmd/gosungctl -h
 go run ./cmd/gosung-watchdog -h
-gofmt -l cmd internal
+go run ./cmd/gosung-chrome -h
+gofmt -l cmd internal integration
 git diff --check
 ```
 
@@ -381,10 +384,11 @@ permit or closed channel makes the gate terminal. A restarted watchdog needs
 a fresh pipe and gate from the trusted supervisor.
 
 These mechanisms provide a revocation signal and an authorization check to
-the resource owner. The resource integration must honor both. A compromised
-trusted writer, a hung resource supervisor, or a resource that caches
-authorization across expiry is outside the verified containment boundary.
-The isolated test resource responds by terminating its owned synthetic child.
+the resource owner. The resource integration must honor both. Phase 4B.3's
+synthetic resource depends on its supervisor to handle revocation. The
+disposable Chrome integration adds a systemd-managed supervisor deadline and
+kernel cgroup cleanup. The enrolled writer and host enforcement facilities
+remain within the trusted boundary.
 
 ### Shutdown interlock
 
@@ -396,6 +400,122 @@ The current server has no trusted workload completion channel. After any
 possible positive publication it refuses to commit `CLEAN`, preserves the
 unsafe state, and requires trusted recovery. A run with no positive
 publication may complete the existing clean shutdown checks.
+
+## Isolated Chrome/Selkies experiment
+
+### Authorization and isolation
+
+The harness creates one cold container from an already-cached Chrome image
+selected by full image ID. It uses a private network namespace with only
+loopback, a private PID namespace, no published ports, a tmpfs browser
+profile, bounded CPU, memory and PID usage, and Docker restart disabled.
+Its only host bind mount is the disposable root-owned launch channel.
+The harness creates a unique resource ID, creates a separate SQLite database,
+and reserves distinct unused non-root UIDs and a non-root GID without creating
+host accounts. The daemon, administrator, and scoped container supervisor run
+as root in this experiment.
+
+The supervisor serves HTTPS on an ephemeral IPv4 loopback port. The test
+client trusts the disposable certificate and authenticates with one random
+credential for the fixed Member. The request cannot select a different Member,
+resource or reward day. The supervisor strips this credential before
+forwarding. It rejects foreign authorities and origins and only accepts
+redemption through an authenticated POST to `/_gosung/redeem` with the header
+`X-Gosung-Redeem: 1`. The adapter uses its enrolled UID over the protected
+access socket to redeem and to check admission. The watchdog uses its own UID
+and the private inherited pipe. The container starts Chrome only after the
+resource-side gate accepts a current lease. Each proxied HTTP or WebSocket
+request requires both adapter admission and a live gate, with a second gate
+check after the admission exchange.
+
+The backend connection is created in the pinned private network namespace
+and connects to its own loopback port 3000. The supervisor verifies that the
+inspected container PID belongs to the per-run cgroup. The host and other
+containers have no backend network route. The one-use FIFO is unlinked before
+launch. A later restart of that Docker container finds no launch token.
+Concurrent redemption retries and refreshes retain the durable original
+deadline.
+
+### Cutoff and fault containment
+
+The supervisor closes all frontend sockets, including upgraded WebSockets,
+when the gate denies use. It writes to the dedicated cgroup v2 `cgroup.kill`
+file and waits for emptiness. This covers Chrome, Selkies and their
+descendants with no Docker API call on the termination path.
+
+The supervisor runs in a separate transient systemd unit, outside the workload
+cgroup. It validates the unit's main PID, notification policy, watchdog
+configuration, and exact scoped cleanup command before it can activate the
+workload. The unit requires a heartbeat from the supervisor and has
+`Restart=no` and `WatchdogSignal=SIGKILL`. If the supervisor dies or stops
+responding, systemd PID 1 runs the same scoped cgroup cleanup from
+`ExecStopPost`. The one-second watchdog is a supervisor failure detector.
+The harness also gives the transient unit a 100-second maximum runtime.
+Normal expiry uses the original lease and session deadlines. Observed stream
+closure, cgroup emptiness and Docker exit are separate observations, and
+scheduling and kernel cleanup can add latency.
+
+The trusted boundary includes the Linux kernel, native clocks, PID 1, the
+root launcher, the enrolled watchdog and the pinned image. A privileged
+operator can change container networking or cgroup membership. The experiment
+does not defend against compromised host administration, PID 1 failure,
+uninterruptible tasks, or a compromised enrolled process. The controller
+still records an unsafe shutdown after publishing external authorization.
+The harness observes the cgroup and container independently before exercising
+trusted recovery. It does not feed a client acknowledgment into the durable
+interlock or certify `CLEAN` based on a lease deadline.
+
+### Native test procedure
+
+Run on a Linux host with systemd, Docker using the systemd cgroup v2 driver,
+the cached `lscr.io/linuxserver/chrome:latest` image, Python 3 and OpenSSL,
+and authorized native sudo. The harness uses no Compose project, browser
+profile, published backend port, image pull or external network. It validates
+each new container before starting it and checks the existing container and
+host browser and Teleport process baselines after cleanup.
+
+```sh
+export PATH="/workspaces/linkport-monitor/.go-toolchain/bin:$PATH"
+export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=1
+export GOFLAGS=-mod=vendor GOMAXPROCS=2
+build_dir=$(mktemp -d)
+go build -o "$build_dir/" ./cmd/gosung ./cmd/gosungctl \
+  ./cmd/gosung-watchdog ./cmd/gosung-chrome
+go test -c -o "$build_dir/phase5-controller" ./integration
+sudo -n /usr/bin/python3 integration/selkies_live.py --binary-dir "$build_dir"
+rm -f -- "$build_dir/gosung" "$build_dir/gosungctl" "$build_dir/gosung-watchdog" \
+  "$build_dir/gosung-chrome" "$build_dir/phase5-controller"
+rmdir -- "$build_dir"
+```
+
+Pass scenario names after the binary directory to select individual runs.
+Use `--help` to list them. The diagnostic results are emitted as JSON lines.
+Each completed run removes its unit, slice, container and private files. If
+cleanup fails, the harness reports the retained private directory. For an
+abruptly terminated launcher, confirm the exact disposable label
+`gosung.phase5=<run-id>` and full container ID before stopping only
+`gosungchrome<run-id>.service` and removing that container. Verify that
+its workload cgroup is empty and its HTTPS listener is gone, then stop the
+matching `gosungchrome<run-id>.slice`. Before
+terminating a remaining test controller, verify its executable and the
+disposable database path through `/proc`. Remove only that run's private
+files after cleanup. Never reuse its profile or database for a new run.
+
+The expiry trials use a test-only controller with a constant wall-clock
+offset to place the approved policy cutoff about 30 seconds ahead. Its native
+`CLOCK_BOOTTIME` remains unchanged. The browser supervisor and watchdog still
+sample both native clocks. The standard trial uses the production five-second
+lease and two-second renewal settings. Other fault trials use shortened leases
+with a native-clock controller. None of these experiments changes host time,
+suspends or reboots the host, or tests live Tögal integration.
+
+The automated probe authenticates over TLS, negotiates a real WebSocket and
+looks for encoded video before testing cutoff. It checks denied reconnection,
+kernel cgroup emptiness, Docker exit with PID zero, and whether a replayed
+container start can launch Chrome. The fault scenarios use real `SIGKILL`
+and `SIGSTOP` on disposable processes. The harness verifies the terminal
+session and the daily consumption after trusted recovery. It does not measure
+human interactions with the streamed browser.
 
 ## Durable clock security
 
@@ -547,5 +667,6 @@ and enforcement by the resource owner.
 
 Physical power loss, hot-journal timing, physical storage failure, real host
 suspend and reboot, extended NTP behavior, and network filesystems remain
-unverified. Production resource integration and workload termination remain
-future work.
+unverified. The Chrome path is a local test with a disposable identity and
+transient containment. Production authentication, deployment and Tögal
+integration remain separate work.

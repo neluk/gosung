@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 
+	"gosung/internal/lease"
 	"gosung/internal/leaseipc"
+	"gosung/internal/lifecycle"
 	"gosung/internal/unixwire"
 )
 
@@ -28,6 +30,35 @@ func AdminRequest(ctx context.Context, directory string, serverUID uint32, reque
 		return Response{}, errors.New("administrator response does not match the request")
 	}
 	return result, err
+}
+
+// AdapterRequest authenticates the daemon and sends a single resource-scoped
+// operation under the caller's enrolled Linux identity.
+func AdapterRequest(ctx context.Context, directory string, serverUID uint32, operation Operation, scope lease.Scope) (Response, error) {
+	if operation != Redeem && operation != Admit {
+		return Response{}, errors.New("unsupported adapter client operation")
+	}
+	request := Request{Version: Version, Operation: operation, Member: scope.Member, Resource: scope.Resource, Day: scope.Day}
+	frame, err := unixwire.EncodeFrame(request)
+	if err != nil {
+		return Response{}, err
+	}
+	if _, problem := parseRequest(frame, access); problem != "" {
+		return Response{}, fmt.Errorf("invalid adapter request (%s)", problem)
+	}
+	reply, err := unixwire.Exchange(ctx, directory, accessSocket, 0660, serverUID, request)
+	if err != nil {
+		return Response{}, err
+	}
+	response, err := parseResponse(reply)
+	if err != nil || !response.OK {
+		return response, err
+	}
+	if operation == Admit && response.Admitted != nil ||
+		operation == Redeem && response.Session != nil && response.Session.State == lifecycle.SessionActive {
+		return response, nil
+	}
+	return Response{}, errors.New("invalid adapter authorization response")
 }
 
 type WatchdogClient = leaseipc.Client
