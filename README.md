@@ -1,8 +1,9 @@
-# Gosung deterministic policy core
+# Gosung policy and grant lifecycle
 
-Phase 2A validates the prototype policy and calculates calendar dates, cutoffs,
-midnights, and session deadlines from caller-supplied timestamps. The executable
-runs the existing SQLite and YAML dependency smoke checks.
+Gosung is Neluk's independent access enforcer. Phase 2A validates the prototype
+policy and calculates calendar boundaries and deadlines. Phase 2B uses that policy
+to track grants and sessions in memory. The executable runs the existing SQLite
+and YAML dependency smoke checks.
 
 ## Offline verification
 
@@ -19,8 +20,14 @@ go test -race ./...
 go test -cover ./...
 go vet ./...
 go run .
+gofmt -l internal/policy internal/lifecycle
 git diff --check
 ```
+
+The `gofmt` command should print no paths. For new files that are still untracked,
+run `git diff --no-index --check /dev/null <path>` for each file. A clean check
+prints no diagnostics. Git can return status 1 because the file differs from
+`/dev/null`.
 
 ## Policy configuration
 
@@ -52,12 +59,45 @@ along with aliases, merge keys, and extra YAML documents.
   cutoff takes effect at the first instant the local clock reaches or passes it.
 - A zero-value policy returns an error from every time calculation.
 
+## In-memory grant and session lifecycle
+
+Trusted in-process code supplies eligibility through `IssueEligible`. It verifies
+the member and resource before calling Gosung. The store has no member-facing
+issuance interface. Earned-credit accounting and Mission Contracts remain the
+responsibility of Melong and Samaya, respectively.
+
+A grant is bound to the member, resource, and policy-local date. Issuance is
+idempotent for that binding. A second resource for the same member and date is
+denied. A new date requires fresh eligibility and explicit redemption.
+
+| Grant state | Session state | Transition |
+| --- | --- | --- |
+| `issued` | `none` | Trusted issuance records eligibility without starting the timer. |
+| `redeemed` | `active` | Explicit redemption before cutoff starts the session immediately. |
+| `expired` | `none` | The local day ends before redemption. |
+| `redeemed` | `expired` | The session reaches its deadline or the local day ends. |
+| `redeemed` | `forfeited` | The member voluntarily terminates an active session. |
+
+An active redemption retry returns the original redemption instant and deadline.
+Admission requires a matching grant, authenticated member, and requested
+resource, with time remaining on the same local date. `Status` reports the
+remaining duration without issuing or redeeming a grant. Expiry is evaluated
+when the matching record is accessed. Disconnecting has no state transition.
+Reconnecting uses the same admission check and the original deadline. Expiry and
+forfeiture are terminal, and repeated termination preserves the terminal state.
+
+One mutex serializes daily uniqueness checks, redemption, admission, expiry,
+and termination. Terminal records stay in memory to preserve daily uniqueness
+and prevent reactivation during the life of the store.
+
 ## Limitations and next milestone
 
-Timezone rules depend on the IANA data available to Go. Phase 2A supplies a
-calculation library and a dependency smoke executable. Grant state, storage, and
-resource enforcement remain future work.
+The store loses its records on restart and provides no protection against host
+clock manipulation. Time inputs and authenticated member identities must come
+from trusted callers. Timezone rules depend on the IANA data available to Go.
+This in-memory prototype is not a deployable authorization authority. It has no
+live resource enforcement, persistence, or production authentication.
 
-The next milestone should model and test the grant lifecycle in memory, covering
-one reward per local date, explicit redemption, expiry at the next date boundary,
-and forfeiture on voluntary termination. The deadline stays fixed once redeemed.
+The next milestone should add SQLite persistence and restart recovery for daily
+uniqueness, original deadlines, and terminal states. Protected administration
+and live resource enforcement are separate milestones.
