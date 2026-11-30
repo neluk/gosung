@@ -1,4 +1,4 @@
-// Package lifecycle tracks Gosung grants and sessions in memory.
+// Package lifecycle tracks Gosung grants and sessions.
 package lifecycle
 
 import (
@@ -54,12 +54,13 @@ type Status struct {
 	Remaining  time.Duration
 }
 
-// Store serializes reward transitions. Construct it with New and use it by
-// pointer. All time inputs must come from a trusted caller.
+// Store serializes reward transitions. Construct it with New or OpenSQLite and
+// use it by pointer. All time inputs must come from a trusted caller.
 type Store struct {
 	mu     sync.Mutex
 	policy policy.Policy
 	grants map[memberDay]*grant
+	sqlite *sqliteStore
 }
 
 type memberDay struct {
@@ -75,6 +76,28 @@ type grant struct {
 	session    SessionState
 	redeemedAt time.Time
 	deadline   time.Time
+	terminalAt time.Time
+}
+
+// A grant edit receives the current record and returns its replacement, if any.
+// A denial can also return an expiry to persist before reporting the denial.
+type grantEdit func(current *grant) (next *grant, decision error)
+
+func (s *Store) ready() bool {
+	return s != nil && (s.grants != nil || s.sqlite != nil)
+}
+
+func (s *Store) update(key memberDay, edit grantEdit) error {
+	if s.sqlite != nil {
+		return s.sqlite.update(key, edit)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next, decision := edit(s.grants[key])
+	if next != nil {
+		s.grants[key] = next
+	}
+	return decision
 }
 
 // New constructs an empty store using a validated policy.
@@ -93,7 +116,7 @@ func (s *Store) IssueEligible(member, resource string, at time.Time) (GrantID, e
 	if !validRequest(member, resource, at) {
 		return GrantID{}, ErrInvalidInput
 	}
-	if s == nil || s.grants == nil {
+	if !s.ready() {
 		return GrantID{}, ErrDenied
 	}
 	at = at.UTC()
@@ -104,54 +127,50 @@ func (s *Store) IssueEligible(member, resource string, at time.Time) (GrantID, e
 	id := GrantID{Member: member, Resource: resource, Day: day}
 	key := memberDay{member: member, day: day}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if existing, ok := s.grants[key]; ok {
-		if err := existing.evaluate(s.policy, id, day, at); err != nil {
-			return GrantID{}, err
+	err = s.update(key, func(current *grant) (*grant, error) {
+		if current != nil {
+			next := *current
+			if err := next.evaluate(s.policy, id, day, at); err != nil {
+				return nil, err
+			}
+			return &next, nil
 		}
-		return id, nil
-	}
-	midnight, err := s.policy.NextLocalMidnight(at)
+		midnight, err := s.policy.NextLocalMidnight(at)
+		if err != nil {
+			return nil, err
+		}
+		if !midnight.After(at) {
+			return nil, ErrDenied
+		}
+		return &grant{id: id, issuedAt: at, midnight: midnight, state: GrantIssued, session: SessionNone}, nil
+	})
 	if err != nil {
 		return GrantID{}, err
 	}
-	if !midnight.After(at) {
-		return GrantID{}, ErrDenied
-	}
-	s.grants[key] = &grant{id: id, issuedAt: at, midnight: midnight, state: GrantIssued, session: SessionNone}
 	return id, nil
 }
 
 // Redeem starts the sole session for a grant. An active retry returns the
 // original redemption time and deadline with updated remaining time.
 func (s *Store) Redeem(id GrantID, member, resource string, at time.Time) (Status, error) {
-	if s == nil {
-		return Status{}, ErrDenied
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	at = at.UTC()
-	g, err := s.lookup(id, member, resource, at)
-	if err != nil {
-		return Status{}, err
-	}
-	if g.session == SessionActive {
-		return g.status(at), nil
-	}
-	if g.state != GrantIssued {
-		return Status{}, ErrDenied
-	}
-	deadline, err := s.policy.RedemptionDeadline(at)
-	if err != nil {
-		return Status{}, err
-	}
-	if !deadline.After(at) || deadline.After(g.midnight) {
-		return Status{}, ErrDenied
-	}
-	g.state, g.session = GrantRedeemed, SessionActive
-	g.redeemedAt, g.deadline = at, deadline
-	return g.status(at), nil
+	return s.access(id, member, resource, at, func(g *grant, at time.Time) error {
+		if g.session == SessionActive {
+			return nil
+		}
+		if g.state != GrantIssued {
+			return ErrDenied
+		}
+		deadline, err := s.policy.RedemptionDeadline(at)
+		if err != nil {
+			return err
+		}
+		if !deadline.After(at) || deadline.After(g.midnight) {
+			return ErrDenied
+		}
+		g.state, g.session = GrantRedeemed, SessionActive
+		g.redeemedAt, g.deadline = at, deadline
+		return nil
+	})
 }
 
 // Admit reports whether the specified member may access the specified resource
@@ -164,71 +183,75 @@ func (s *Store) Admit(id GrantID, member, resource string, at time.Time) bool {
 // Status evaluates expiry and returns a snapshot scoped to the supplied member
 // and resource.
 func (s *Store) Status(id GrantID, member, resource string, at time.Time) (Status, error) {
-	if s == nil {
-		return Status{}, ErrDenied
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	at = at.UTC()
-	g, err := s.lookup(id, member, resource, at)
-	if err != nil {
-		return Status{}, err
-	}
-	return g.status(at), nil
+	return s.access(id, member, resource, at, nil)
 }
 
 // Terminate forfeits an active session. Forfeited and expired sessions retain
 // their terminal states on retries.
 func (s *Store) Terminate(id GrantID, member, resource string, at time.Time) (Status, error) {
-	if s == nil {
-		return Status{}, ErrDenied
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	at = at.UTC()
-	g, err := s.lookup(id, member, resource, at)
-	if err != nil {
-		return Status{}, err
-	}
-	if g.state != GrantRedeemed {
-		return Status{}, ErrDenied
-	}
-	if g.session == SessionActive {
-		g.session = SessionForfeited
-	}
-	return g.status(at), nil
+	return s.access(id, member, resource, at, func(g *grant, at time.Time) error {
+		if g.state != GrantRedeemed {
+			return ErrDenied
+		}
+		if g.session == SessionActive {
+			g.session, g.terminalAt = SessionForfeited, at
+		}
+		return nil
+	})
 }
 
-// lookup requires the store lock and evaluates expiry for a matching grant.
-func (s *Store) lookup(id GrantID, member, resource string, at time.Time) (*grant, error) {
+func (s *Store) access(id GrantID, member, resource string, at time.Time, action func(*grant, time.Time) error) (Status, error) {
+	if !s.ready() {
+		return Status{}, ErrDenied
+	}
+	at = at.UTC()
 	if !validRequest(member, resource, at) {
-		return nil, ErrInvalidInput
+		return Status{}, ErrInvalidInput
 	}
 	if id.Member != member || id.Resource != resource {
-		return nil, ErrDenied
+		return Status{}, ErrDenied
 	}
 	day, err := s.policy.CalendarDay(at)
 	if err != nil {
-		return nil, err
+		return Status{}, err
 	}
-	g := s.grants[memberDay{member: member, day: id.Day}]
-	if err := g.evaluate(s.policy, id, day, at); err != nil {
-		return nil, err
+	var status Status
+	err = s.update(memberDay{member: member, day: id.Day}, func(current *grant) (*grant, error) {
+		if current == nil {
+			return nil, ErrDenied
+		}
+		next := *current
+		if err := next.evaluate(s.policy, id, day, at); err != nil {
+			return nil, err
+		}
+		if action != nil {
+			if err := action(&next, at); err != nil {
+				return &next, err
+			}
+		}
+		status = next.status(at)
+		return &next, nil
+	})
+	if err != nil {
+		return Status{}, err
 	}
-	return g, nil
+	if s.sqlite != nil {
+		status.Deadline = status.Deadline.UTC()
+	}
+	return status, nil
 }
 
 func (g *grant) evaluate(p policy.Policy, id GrantID, day policy.Date, at time.Time) error {
-	if g == nil || g.id != id || !g.valid(p) || at.Before(g.issuedAt) ||
+	if g.id != id || !g.valid(p) || at.Before(g.issuedAt) ||
 		(!g.redeemedAt.IsZero() && at.Before(g.redeemedAt)) {
 		return ErrDenied
 	}
 	dayEnded := day != g.id.Day || !at.Before(g.midnight)
 	if g.state == GrantIssued && dayEnded {
-		g.state = GrantExpired
+		g.state, g.terminalAt = GrantExpired, at
 	}
 	if g.session == SessionActive && (dayEnded || !at.Before(g.deadline)) {
-		g.session = SessionExpired
+		g.session, g.terminalAt = SessionExpired, at
 	}
 	return nil
 }
@@ -237,22 +260,46 @@ func (g *grant) valid(p policy.Policy) bool {
 	if g.issuedAt.IsZero() || !g.midnight.After(g.issuedAt) {
 		return false
 	}
+	issuedDay, dayErr := p.CalendarDay(g.issuedAt)
+	midnight, midnightErr := p.NextLocalMidnight(g.issuedAt)
+	if dayErr != nil || midnightErr != nil || issuedDay != g.id.Day || !midnight.Equal(g.midnight) {
+		return false
+	}
+	terminalDay, err := p.CalendarDay(g.terminalAt)
+	ended := err == nil && !g.terminalAt.IsZero() && (terminalDay != g.id.Day || !g.terminalAt.Before(g.midnight))
 	switch g.state {
 	case GrantIssued, GrantExpired:
-		return g.session == SessionNone && g.redeemedAt.IsZero() && g.deadline.IsZero()
-	case GrantRedeemed:
-		if g.session != SessionActive && g.session != SessionExpired && g.session != SessionForfeited {
+		if g.session != SessionNone || !g.redeemedAt.IsZero() || !g.deadline.IsZero() {
 			return false
 		}
+		if g.state == GrantExpired {
+			return ended && !g.terminalAt.Before(g.issuedAt)
+		}
+		return g.terminalAt.IsZero()
+	case GrantRedeemed:
 		if g.redeemedAt.IsZero() || g.redeemedAt.Before(g.issuedAt) ||
 			!g.deadline.After(g.redeemedAt) || g.deadline.After(g.midnight) {
 			return false
 		}
+		day, dayErr := p.CalendarDay(g.redeemedAt)
 		deadline, err := p.RedemptionDeadline(g.redeemedAt)
-		return err == nil && g.deadline.Equal(deadline)
+		if dayErr != nil || day != g.id.Day || err != nil || !g.deadline.Equal(deadline) {
+			return false
+		}
+		switch g.session {
+		case SessionActive:
+			return g.terminalAt.IsZero()
+		case SessionExpired:
+			return !g.terminalAt.IsZero() && !g.terminalAt.Before(g.redeemedAt) &&
+				(ended || !g.terminalAt.Before(g.deadline))
+		case SessionForfeited:
+			return !g.terminalAt.IsZero() && !g.terminalAt.Before(g.redeemedAt) &&
+				!ended && g.terminalAt.Before(g.deadline)
+		}
 	default:
 		return false
 	}
+	return false
 }
 
 func (g *grant) status(at time.Time) Status {

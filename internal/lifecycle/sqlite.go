@@ -1,0 +1,420 @@
+package lifecycle
+
+import (
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+
+	"gosung/internal/policy"
+)
+
+var (
+	// ErrStorage indicates an unavailable, incompatible, or inconsistent database.
+	ErrStorage = errors.New("lifecycle storage failure")
+	// ErrIncompatiblePolicy indicates a policy different from the persisted policy.
+	ErrIncompatiblePolicy = errors.New("lifecycle database policy differs")
+)
+
+const sqliteBusyMillis = 5000
+
+type sqliteStore struct {
+	db           *sql.DB
+	path         string
+	file         os.FileInfo
+	identity     string
+	schemaCookie int
+}
+
+// OpenSQLite opens a lifecycle database at path or initializes a new file if
+// the path is absent. Existing files must already have the supported schema
+// and the supplied policy. Close the returned store when finished.
+func OpenSQLite(path string, p policy.Policy) (*Store, error) {
+	identity, err := p.StorageIdentity()
+	if err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, fmt.Errorf("%w: empty SQLite path", ErrStorage)
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve SQLite path: %w", ErrStorage, err)
+	}
+
+	f, err := os.OpenFile(absolute, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	created := err == nil
+	switch {
+	case created:
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("%w: close new SQLite file: %w", ErrStorage, err)
+		}
+	case !errors.Is(err, os.ErrExist):
+		return nil, fmt.Errorf("%w: create SQLite file: %w", ErrStorage, err)
+	}
+	file, err := os.Stat(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("%w: stat SQLite file: %w", ErrStorage, err)
+	}
+	if !file.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: SQLite path is not a regular file", ErrStorage)
+	}
+
+	uri := url.URL{Scheme: "file", Path: absolute}
+	uri.RawQuery = url.Values{
+		"mode":                      {"rw"},
+		"cache":                     {"private"},
+		"_busy_timeout":             {fmt.Sprint(sqliteBusyMillis)},
+		"_foreign_keys":             {"on"},
+		"_ignore_check_constraints": {"off"},
+		"_recursive_triggers":       {"on"},
+		"_synchronous":              {"EXTRA"},
+		"_txlock":                   {"immediate"},
+	}.Encode()
+	db, err := sql.Open("sqlite3", uri.String())
+	if err != nil {
+		return nil, fmt.Errorf("%w: open SQLite: %w", ErrStorage, err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity}
+	if err := storage.initialize(created); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("%w: initialize SQLite: %w", ErrStorage, err)
+	}
+	return &Store{policy: p, sqlite: storage}, nil
+}
+
+// Close releases the SQLite connection. A closed SQLite store denies access.
+// Close has no effect on an in-memory store.
+func (s *Store) Close() error {
+	if s == nil || s.sqlite == nil {
+		return nil
+	}
+	return s.sqlite.db.Close()
+}
+
+func (s *sqliteStore) initialize(created bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := verifySQLiteSettings(tx); err != nil {
+		return err
+	}
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if created && version == 0 {
+		for _, definition := range lifecycleSchema {
+			if _, err := tx.Exec(definition); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("INSERT INTO lifecycle_policy (id, identity) VALUES (1, ?)", s.identity); err != nil {
+			return err
+		}
+		// SQLite PRAGMA assignments do not accept bound parameters.
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", lifecycleSchemaVersion)); err != nil {
+			return err
+		}
+	} else if version != lifecycleSchemaVersion {
+		return fmt.Errorf("unsupported lifecycle schema version %d", version)
+	}
+	if err := verifyLifecycleSchema(tx); err != nil {
+		return err
+	}
+	if err := s.verifyPolicy(tx); err != nil {
+		return err
+	}
+	if err := verifySQLiteIntegrity(tx); err != nil {
+		return err
+	}
+	if err := tx.QueryRow("PRAGMA schema_version").Scan(&s.schemaCookie); err != nil {
+		return err
+	}
+	if err := s.verifyFile(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func verifyJournalMode(tx *sql.Tx) error {
+	var journal string
+	if err := tx.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
+		return err
+	}
+	if journal != "delete" {
+		return fmt.Errorf("SQLite journal mode is %q, expected delete", journal)
+	}
+	return nil
+}
+
+func verifySQLiteSettings(tx *sql.Tx) error {
+	if err := verifyJournalMode(tx); err != nil {
+		return err
+	}
+	for _, setting := range []struct {
+		query string
+		want  int
+	}{
+		{"PRAGMA synchronous", 3}, // EXTRA
+		{"PRAGMA foreign_keys", 1},
+		{"PRAGMA ignore_check_constraints", 0},
+		{"PRAGMA recursive_triggers", 1},
+		{"PRAGMA busy_timeout", sqliteBusyMillis},
+	} {
+		var value int
+		if err := tx.QueryRow(setting.query).Scan(&value); err != nil {
+			return err
+		}
+		if value != setting.want {
+			return fmt.Errorf("%s returned %d, expected %d", setting.query, value, setting.want)
+		}
+	}
+	return nil
+}
+
+func verifyLifecycleSchema(tx *sql.Tx) error {
+	expected := make(map[string]bool, len(lifecycleSchema))
+	for _, definition := range lifecycleSchema {
+		expected[definition] = true
+	}
+	rows, err := tx.Query("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var definition string
+		if err := rows.Scan(&definition); err != nil {
+			return err
+		}
+		if !expected[definition] {
+			return errors.New("unexpected lifecycle schema definition")
+		}
+		delete(expected, definition)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(expected) != 0 {
+		return errors.New("incomplete lifecycle schema")
+	}
+	return nil
+}
+
+func verifySQLiteIntegrity(tx *sql.Tx) error {
+	var check string
+	if err := tx.QueryRow("PRAGMA integrity_check(1)").Scan(&check); err != nil {
+		return err
+	}
+	if check != "ok" {
+		return fmt.Errorf("SQLite integrity check failed: %s", check)
+	}
+	rows, err := tx.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return errors.New("SQLite foreign key check failed")
+	}
+	return rows.Err()
+}
+
+func (s *sqliteStore) verifyPolicy(tx *sql.Tx) error {
+	var identity string
+	if err := tx.QueryRow("SELECT identity FROM lifecycle_policy WHERE id = 1").Scan(&identity); err != nil {
+		return err
+	}
+	if identity != s.identity {
+		return ErrIncompatiblePolicy
+	}
+	return nil
+}
+
+func (s *sqliteStore) verifyDatabase(tx *sql.Tx) error {
+	if err := verifyJournalMode(tx); err != nil {
+		return err
+	}
+	var version, cookie int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if err := tx.QueryRow("PRAGMA schema_version").Scan(&cookie); err != nil {
+		return err
+	}
+	if version != lifecycleSchemaVersion || cookie != s.schemaCookie {
+		return errors.New("lifecycle schema version or definition changed")
+	}
+	return s.verifyPolicy(tx)
+}
+
+func (s *sqliteStore) verifyFile() error {
+	current, err := os.Stat(s.path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(current, s.file) {
+		return errors.New("lifecycle database file was replaced")
+	}
+	return nil
+}
+
+func (s *sqliteStore) update(key memberDay, edit grantEdit) error {
+	if err := s.verifyFile(); err != nil {
+		return fmt.Errorf("%w: check lifecycle database file: %w", ErrStorage, err)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("%w: begin lifecycle transaction: %w", ErrStorage, err)
+	}
+	defer tx.Rollback()
+	if err := s.verifyDatabase(tx); err != nil {
+		return fmt.Errorf("%w: verify lifecycle database: %w", ErrStorage, err)
+	}
+
+	before, err := loadGrant(tx, key)
+	if err != nil {
+		return fmt.Errorf("%w: load grant: %w", ErrStorage, err)
+	}
+	next, decision := edit(before)
+	if next != nil && (before == nil || *next != *before) {
+		if err := saveGrant(tx, next, before == nil); err != nil {
+			return fmt.Errorf("%w: save grant: %w", ErrStorage, err)
+		}
+	}
+	// Expiry can accompany a denial. Publish the decision only after commit.
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit lifecycle transaction: %w", ErrStorage, err)
+	}
+	if err := s.verifyFile(); err != nil {
+		return fmt.Errorf("%w: check lifecycle database file after commit: %w", ErrStorage, err)
+	}
+	return decision
+}
+
+// Count both present and matching events. The event primary key and the
+// expected count together detect missing, unexpected, or inconsistent events.
+const readGrant = `
+	SELECT g.resource, g.issued_at, g.midnight, g.grant_state, g.session_state,
+		g.redeemed_at, g.deadline, g.terminal_at,
+		count(e.kind),
+		count(CASE WHEN
+			(e.kind = 'issued' AND e.occurred_at = g.issued_at)
+			OR (e.kind = 'redeemed' AND e.occurred_at = g.redeemed_at)
+			OR (e.kind = 'grant_expired' AND g.grant_state = 'expired' AND e.occurred_at = g.terminal_at)
+			OR (e.kind = 'session_expired' AND g.session_state = 'expired' AND e.occurred_at = g.terminal_at)
+			OR (e.kind = 'forfeited' AND g.session_state = 'forfeited' AND e.occurred_at = g.terminal_at)
+		THEN 1 END)
+	FROM grants g
+	LEFT JOIN lifecycle_events e ON e.member = g.member AND e.reward_day = g.reward_day
+	WHERE g.member = ? AND g.reward_day = ?
+	GROUP BY g.member, g.reward_day`
+
+func loadGrant(tx *sql.Tx, key memberDay) (*grant, error) {
+	g := grant{id: GrantID{Member: key.member, Day: key.day}}
+	var issued, midnight, redeemed, deadline, terminal []byte
+	var events, matching, expected int
+	err := tx.QueryRow(readGrant, key.member, rewardDay(key)).Scan(
+		&g.id.Resource, &issued, &midnight, &g.state, &g.session, &redeemed, &deadline, &terminal,
+		&events, &matching,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	expected = 1 // issuance
+	if redeemed != nil {
+		expected++
+	}
+	if terminal != nil {
+		expected++
+	}
+	if events != expected || matching != expected {
+		return nil, errors.New("grant has inconsistent audit events")
+	}
+	for _, field := range []struct {
+		encoded []byte
+		dest    *time.Time
+	}{
+		{issued, &g.issuedAt}, {midnight, &g.midnight}, {redeemed, &g.redeemedAt},
+		{deadline, &g.deadline}, {terminal, &g.terminalAt},
+	} {
+		if err := decodeTime(field.encoded, field.dest); err != nil {
+			return nil, err
+		}
+	}
+	return &g, nil
+}
+
+func saveGrant(tx *sql.Tx, g *grant, insert bool) error {
+	day := rewardDay(memberDay{member: g.id.Member, day: g.id.Day})
+	if insert {
+		_, err := tx.Exec(`
+			INSERT INTO grants (member, reward_day, resource, issued_at, midnight, grant_state, session_state)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			g.id.Member, day, g.id.Resource, encodeTime(g.issuedAt), encodeTime(g.midnight), g.state, g.session)
+		return err
+	}
+	result, err := tx.Exec(`
+		UPDATE grants SET grant_state = ?, session_state = ?, redeemed_at = ?, deadline = ?, terminal_at = ?
+		WHERE member = ? AND reward_day = ?`, g.state, g.session,
+		encodeTime(g.redeemedAt), encodeTime(g.deadline), encodeTime(g.terminalAt), g.id.Member, day)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return fmt.Errorf("updated %d grant rows, expected one", count)
+	}
+	return nil
+}
+
+func rewardDay(key memberDay) string {
+	return fmt.Sprintf("%d-%02d-%02d", key.day.Year, key.day.Month, key.day.Day)
+}
+
+// Store Unix seconds with the sign bit flipped, then nanoseconds, in big
+// endian order. SQLite BLOB comparisons then follow chronological order,
+// including instants before 1970. A missing instant is SQL NULL.
+func encodeTime(at time.Time) []byte {
+	if at.IsZero() {
+		return nil
+	}
+	encoded := make([]byte, 12)
+	binary.BigEndian.PutUint64(encoded, uint64(at.Unix())^(1<<63))
+	binary.BigEndian.PutUint32(encoded[8:], uint32(at.Nanosecond()))
+	return encoded
+}
+
+func decodeTime(encoded []byte, dest *time.Time) error {
+	if encoded == nil {
+		return nil
+	}
+	if len(encoded) != 12 || binary.BigEndian.Uint32(encoded[8:]) >= 1_000_000_000 {
+		return errors.New("invalid stored timestamp")
+	}
+	seconds := int64(binary.BigEndian.Uint64(encoded) ^ (1 << 63))
+	at := time.Unix(seconds, int64(binary.BigEndian.Uint32(encoded[8:]))).UTC()
+	if at.IsZero() {
+		return errors.New("invalid zero stored timestamp")
+	}
+	*dest = at
+	return nil
+}

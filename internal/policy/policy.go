@@ -36,6 +36,14 @@ type Date struct {
 	Day   int
 }
 
+// StorageIdentity identifies the policy configuration for durable lifecycle data.
+func (p Policy) StorageIdentity() (string, error) {
+	if p.location == nil {
+		return "", ErrInvalidPolicy
+	}
+	return fmt.Sprintf("%s|%d|%02d:00", p.location, rewardMinutes, cutoffHour), nil
+}
+
 // ParseYAML validates a single policy document with all fields explicitly set.
 func ParseYAML(data []byte) (Policy, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))

@@ -26,6 +26,16 @@ func TestParseYAML(t *testing.T) {
 	}
 }
 
+func TestStorageIdentity(t *testing.T) {
+	p := parsePolicy(t, "America/New_York")
+	if id, err := p.StorageIdentity(); err != nil || id != "America/New_York|30|19:00" {
+		t.Fatalf("storage identity = %q, %v", id, err)
+	}
+	if id, err := (policy.Policy{}).StorageIdentity(); id != "" || !errors.Is(err, policy.ErrInvalidPolicy) {
+		t.Fatalf("zero policy storage identity = %q, %v", id, err)
+	}
+}
+
 func TestParseYAMLRejectsInvalidPolicy(t *testing.T) {
 	withZone := func(value string) string {
 		return strings.Replace(exampleYAML, "America/New_York", value, 1)
