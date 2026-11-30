@@ -1,6 +1,6 @@
 package lifecycle
 
-const lifecycleSchemaVersion = 2
+const lifecycleSchemaVersion = 3
 
 // Schema 1 definitions are frozen for exact validation before migration.
 const policyTable = `CREATE TABLE lifecycle_policy (
@@ -95,7 +95,10 @@ var lifecycleSchemaV1 = []string{
 	grantForwardV1, grantIssueAuditTrigger, grantUpdateAuditV1,
 }
 
-const grantsTable = `CREATE TABLE grants (
+const terminalKindsV2 = "'elapsed', 'clock_fault', 'migration'"
+const terminalKindsV3 = terminalKindsV2 + ", 'service_safety'"
+
+const grantTableStart = `CREATE TABLE grants (
 	member TEXT NOT NULL,
 	reward_day TEXT NOT NULL,
 	resource TEXT NOT NULL,
@@ -109,7 +112,9 @@ const grantsTable = `CREATE TABLE grants (
 	boot_id TEXT,
 	boot_started INTEGER,
 	boot_deadline INTEGER,
-	clock_terminal TEXT CHECK (clock_terminal IN ('elapsed', 'clock_fault', 'migration')),
+	clock_terminal TEXT CHECK (clock_terminal IN (`
+
+const grantTableBody = `)),
 	PRIMARY KEY (member, reward_day),
 	CHECK (
 		(boot_id IS NULL AND boot_started IS NULL AND boot_deadline IS NULL AND session_state <> 'active')
@@ -131,27 +136,43 @@ const grantsTable = `CREATE TABLE grants (
 			OR (session_state = 'forfeited' AND (
 				(clock_terminal IS NULL AND terminal_at IS NOT NULL AND terminal_at >= redeemed_at AND terminal_at < deadline)
 				OR (clock_terminal IS 'clock_fault' AND boot_id IS NOT NULL)
-				OR (clock_terminal IS 'migration' AND boot_id IS NULL AND terminal_at IS NULL)
+`
+
+const grantTableEnd = `				OR (clock_terminal IS 'migration' AND boot_id IS NULL AND terminal_at IS NULL)
 			))
 		))
 	)
 ) STRICT`
 
-const eventsTable = `CREATE TABLE lifecycle_events (
+const grantsTable = grantTableStart + terminalKindsV2 + grantTableBody + grantTableEnd
+
+const grantsTableV3 = grantTableStart + terminalKindsV3 + grantTableBody + `				OR (clock_terminal IS 'service_safety' AND boot_id IS NOT NULL AND terminal_at IS NULL)
+` + grantTableEnd
+
+const eventsTableStart = `CREATE TABLE lifecycle_events (
 	member TEXT NOT NULL,
 	reward_day TEXT NOT NULL,
 	kind TEXT NOT NULL CHECK (kind IN ('issued', 'redeemed', 'grant_expired', 'session_expired', 'forfeited')),
 	occurred_at BLOB CHECK (length(occurred_at) = 12),
-	clock_terminal TEXT CHECK (clock_terminal IN ('elapsed', 'clock_fault', 'migration')),
+	clock_terminal TEXT CHECK (clock_terminal IN (`
+
+const eventsTableBody = `)),
 	PRIMARY KEY (member, reward_day, kind),
 	FOREIGN KEY (member, reward_day) REFERENCES grants (member, reward_day),
 	CHECK (
 		(clock_terminal IS NULL AND occurred_at IS NOT NULL)
 		OR (clock_terminal IS 'elapsed' AND kind = 'session_expired' AND occurred_at IS NOT NULL)
 		OR (clock_terminal IS 'clock_fault' AND kind = 'forfeited')
-		OR (clock_terminal IS 'migration' AND kind = 'forfeited' AND occurred_at IS NULL)
+`
+
+const eventsTableEnd = `		OR (clock_terminal IS 'migration' AND kind = 'forfeited' AND occurred_at IS NULL)
 	)
 ) STRICT`
+
+const eventsTable = eventsTableStart + terminalKindsV2 + eventsTableBody + eventsTableEnd
+
+const eventsTableV3 = eventsTableStart + terminalKindsV3 + eventsTableBody + `		OR (clock_terminal IS 'service_safety' AND kind = 'forfeited' AND occurred_at IS NULL)
+` + eventsTableEnd
 
 const grantForwardTrigger = `CREATE TRIGGER grants_forward_only BEFORE UPDATE ON grants
 WHEN NOT (
@@ -227,6 +248,10 @@ var lifecycleGrantTriggers = []string{
 	grantStartTrigger, grantDeleteTrigger, grantForwardTrigger, grantIssueAuditTrigger, grantUpdateAuditTrigger,
 }
 
-var lifecycleSchema = append([]string{
+var lifecycleSchemaV2 = append([]string{
 	policyTable, grantsTable, eventsTable, clockEventsTable, clockStateTable,
+}, lifecycleGrantTriggers...)
+
+var lifecycleSchema = append([]string{
+	policyTable, grantsTableV3, eventsTableV3, clockEventsTable, clockStateTable, serviceEventsTable, serviceSafetyTable,
 }, lifecycleGrantTriggers...)

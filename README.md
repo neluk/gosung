@@ -1,10 +1,16 @@
-# Gosung policy and grant lifecycle
+# Gosung service safety and grant lifecycle
 
-Gosung is Neluk's independent access enforcer. The policy core validates the
-prototype policy and calculates calendar boundaries and deadlines. The lifecycle
-uses that policy to track grants and sessions, with an in-memory store and
-durable SQLite storage. The executable runs the SQLite and YAML dependency
-smoke checks.
+Gosung is being developed as an independent security product. Neluk is its first
+integration ecosystem. Gosung owns policy enforcement, durable grants and
+sessions, clock integrity, the service safety interlock, and recovery. Gosung
+will also own authorization leases and independent watchdog enforcement.
+Togal, Samaya, Melong, and Tsok are independent components. The current Go
+module has no dependency on those components, Teleport, Docker, Selkies, or a
+browser interface. Preserve source provenance and existing third-party license
+notices. Proprietary distribution rights still require a separate provenance
+and licensing audit.
+
+The executable runs the SQLite and YAML dependency smoke checks.
 
 ## Offline verification
 
@@ -18,7 +24,9 @@ export GOFLAGS=-mod=vendor GOMAXPROCS=2
 
 go test ./...
 go test -race ./...
-go test -race ./internal/lifecycle -run '^Test(SQLite)?Concurrent' -count=100
+go test -race ./internal/lifecycle -run '^Test(SQLite|Service)?Concurrent' -count=100
+go test -race ./internal/lifecycle -run '^TestServiceCrash' -count=10
+go test ./internal/lifecycle -run 'Schema.*Migration' -v
 go test -cover ./...
 go vet ./...
 go run .
@@ -78,7 +86,7 @@ denied. A new date requires fresh eligibility and explicit redemption.
 | `redeemed` | `active` | Explicit redemption before cutoff starts the session immediately. |
 | `expired` | `none` | The local day ends before redemption. |
 | `redeemed` | `expired` | The session reaches either deadline or the local day ends. |
-| `redeemed` | `forfeited` | The member terminates the session, a clock fault occurs, or migration finds an unverifiable active session. |
+| `redeemed` | `forfeited` | The member terminates the session, a clock or service safety fault occurs, or migration finds an unverifiable active session. |
 
 An active redemption retry returns the original redemption instant and deadline.
 Admission requires a matching grant, authenticated member, and requested
@@ -93,13 +101,118 @@ deterministic in-memory store with trusted time inputs. `lifecycle.OpenSQLite`
 provides the durable store with native clock sampling. Durable issuance,
 redemption, status, admission, and termination take no timestamp argument.
 `OpenSQLiteWithClock` accepts a trusted in-process source for deterministic tests.
+These lower-level APIs are for core implementation and tests. Future service
+handlers must use the gated methods of `lifecycle.Service`. They must keep
+`CreateService`, `Recover`, and other administrative methods on the trusted
+hosting side of that boundary. `Inspect` is a diagnostic snapshot with zero
+remaining authorization time.
+
+## Service safety interlock
+
+### Service and durable states
+
+| Service state | Behavior |
+| --- | --- |
+| `LOCKED` | Default startup state. Denies issuance, redemption, admission, and authorization-bearing status. Trusted callers can run diagnostics and request recovery. |
+| `READY` | Permits normal lifecycle operations while the service holds exclusive ownership and the verified clock and durable interlock remain valid. |
+| `DRAINING` | Denies new authorization and permits scoped termination and diagnostics during shutdown. A successfully shut down handle stays retired in this state. A shutdown failure moves the handle to `LOCKED`. |
+
+| SQLite marker | Meaning |
+| --- | --- |
+| `UNINITIALIZED` | Explicit trusted initialization is required. A clock baseline alone cannot initialize the service. |
+| `CLEAN` | The previous service verified shutdown and certified quiescence. Startup must still verify the clock and reconcile rewards. |
+| `RUNNING` | The owning instance has claimed startup or is serving. Every authorization transaction checks the verified running marker committed by that instance. Any `RUNNING` marker seen by a new owner signals unsafe termination. |
+| `FAULTED` | Trusted recovery is required across restarts. |
+
+`OpenService` opens an existing database. `CreateService` explicitly provisions
+a new database and returns a locked handle. A missing production database or
+missing, invalid, or inconsistent marker denies access. The service has no
+automatic way to recreate that state. When `OpenService` returns a locked
+handle and an error, the caller owns the handle and can diagnose or recover
+under the same exclusive ownership. A nil handle indicates that storage or
+ownership could not be opened.
+
+### Exclusive Linux ownership
+
+Use one database in a dedicated directory on a local Linux filesystem that
+supports SQLite rollback journaling, durable file and directory sync, POSIX
+byte-range locks, and advisory `flock`. The directory must belong to the
+service UID and must exclude group and other writers. The database must be a
+private, singly linked regular file owned by the service UID. Provisioning
+creates it with mode `0600`. Use stable, trusted ancestor paths and a single
+database path for the journal. Keep the database and its directory protected
+from replacement, renames, untrusted writers, and independent SQLite users
+throughout service operation. Advisory locking requires all service instances
+to follow this protocol.
+
+Gosung takes a nonblocking exclusive `flock` on the directory inode before
+opening or provisioning SQLite, then takes a second exclusive `flock` on the
+database inode before inspecting persistent state. The directory lock
+serializes creation and the database lock also guards against inode aliases.
+These locks are independent of SQLite's POSIX transaction locks. Gosung holds
+both file descriptors until the store closes. The kernel releases the locks
+after process exit. The SQLite marker remains in place.
+
+### Startup and unsafe termination
+
+Startup validates the database and schema under exclusive ownership and checks
+the singleton marker against its latest service audit event. For a `CLEAN`
+restart, a short transaction reserves startup by committing a `RUNNING`
+marker with a `startup_pending` event before observing the clock. This
+consumes the previous clean shutdown before a clock fault could be detected
+and then lost. If the reservation cannot commit, startup stops before
+sampling the clock or making an authorization decision. After reservation,
+Gosung verifies the clock and previous boot identity, reconciles elapsed and
+wall-clock expiry, and commits a verified `RUNNING` marker. Only then does
+the in-process service become `READY`. A clean restart on the same boot
+can resume still-valid durable sessions with their original deadlines.
+
+A replacement that sees `RUNNING` atomically records `FAULTED` and
+permanently forfeits outstanding active rewards. This preserves consumed daily
+keys, original deadlines, terminal sessions, and valid unredeemed grants.
+A changed boot identifier retains the separate clock lockdown behavior.
+An unsafe marker cannot be cleared by a clock correction or ordinary restart.
+
+### Shutdown and trusted recovery
+
+Shutdown serializes with in-flight authorization decisions before entering
+`DRAINING`. It then requires an `AuthorizationQuiescer` to establish that
+all outstanding authorizations are unusable. After successful quiescence the
+service reconciles durable session expiry, validates the clock and interlock,
+and commits `CLEAN` as its final durable safety transition. Recording `CLEAN`
+preserves valid reward entitlements for a later same-boot start. Failure to
+establish quiescence, a detected fault, or an uncertain storage operation
+prevents clean shutdown. `Close` releases ownership without certifying
+shutdown and leaves a running marker unsafe. Future request handlers must
+include publication of an authorization in the drain contract. Future leases
+must expire or be independently revoked before quiescence succeeds.
+
+A security-relevant storage error denies the request and latches the service
+in `LOCKED`. Gosung attempts to record a service fault and forfeit active
+rewards. If that transaction also fails, the already durable running marker
+protects the next opener. Later storage success alone cannot re-enable
+authorization or record `CLEAN`.
+
+Trusted in-process administration calls `Service.Recover` after verifying
+the host clock. Recovery requires ownership, validates SQLite and reward
+consistency, samples the clock, and conservatively forfeits outstanding active
+rewards. It retains daily consumption, terminal sessions, and valid unredeemed
+grants. A healthy clock baseline is checked and retained. The existing
+trusted clock recovery rules apply to a missing or faulted baseline,
+including the need for a new explicit call if recovery itself discovers a
+clock fault. The recovery audit, any new clock baseline, and the verified
+`RUNNING` marker commit before the service becomes `READY`. A failed or
+interrupted recovery leaves an unsafe marker and requires another trusted
+recovery attempt. An administrator cannot recover a missing or invalid marker
+through this API.
 
 ## Durable clock security
 
 ### Trusted clock and cumulative tolerance
 
-Before a durable store can grant access, trusted internal administration calls
-`RecoverClock` to establish its first baseline. A baseline records a realtime
+The durable clock core requires a trusted first baseline before it can grant
+access. `Service.Recover` initializes the clock under the service interlock.
+`RecoverClock` is the lower-level clock operation. A baseline records a realtime
 instant, a Linux boot identifier, and a bracket of `CLOCK_BOOTTIME` readings.
 The host timezone and the configured policy timezone are independent.
 
@@ -152,34 +265,20 @@ denies issuance, redemption, admission, and authorization-bearing status.
 state with zero remaining time. A scoped termination retry can retrieve a
 terminal session during durable lockdown.
 
-Opening an initialized store checks its clock continuity. A same-boot service
-restart can recover an active session when the clock validates, both original
-deadlines remain in the future, and the grant still satisfies the policy. A
-different boot identifier triggers durable lockdown and forfeiture, even when
-the new boot's wall time looks correct. A fault survives service restart,
-clock correction, and further reboots. A fresh or migrated database stays
-closed to authorization until its first trusted initialization.
-
-Trusted internal code calls `RecoverClock` after verifying the host clock.
-The operation samples the clock itself and requires a valid observation. It
-establishes a new baseline and records the transition. A healthy baseline
-cannot be replaced by a recovery call. If recovery discovers a fresh fault,
-that call records the fault and a subsequent explicit call can recover.
-Recovered access requires ordinary grant checks, including the original
-policy-local day and cutoff. Recovery preserves consumption and terminal
-states and creates zero grants. The protected administrator interface is a
-Phase 4 requirement.
+A different boot identifier triggers durable clock lockdown and forfeiture,
+even when the new boot's wall time looks correct. A committed clock fault
+survives service restart, clock correction, and further reboots. Recovered
+access still requires ordinary grant checks, including the original
+policy-local day and cutoff.
 
 ## SQLite storage
 
-Use a dedicated path in a trusted, writable local directory. Gosung creates a
-missing file exclusively with mode `0600` and initializes schema version 2
-and the policy metadata in one transaction. An existing file must have a
-supported `PRAGMA user_version`, matching schema definitions, and the
-configured policy identity. Opening runs SQLite integrity and foreign key
-checks. Initialization failures may leave the newly created file for
-inspection. An opener that encounters the file before initialization commits
-can retry.
+Explicit provisioning initializes schema version 3, the policy metadata, and
+the initial clock and service state in one transaction. An existing file
+must have a supported `PRAGMA user_version`, matching schema definitions,
+and the configured policy identity. Opening runs SQLite integrity and
+foreign key checks. Initialization failures may leave the newly created file
+for inspection.
 
 The policy identity includes the configured timezone name, reward duration,
 and cutoff. Opening with a different timezone name is rejected, including an
@@ -208,55 +307,49 @@ timeout, foreign keys, check enforcement, recursive triggers, and synchronous
 mode to each connection. Opening verifies those settings. Transactions check
 journal mode, schema version, schema change counter, and policy identity.
 
-### Schema 1 migration and audit
+### Migration and audit
 
-Opening a version 1 database validates its schema, policy, and integrity
-before migrating. Migration creates the clock tables and upgrades the grant
-tables in a single transaction. It preserves grant IDs, daily uniqueness,
-original redemption instants and wall deadlines, terminal states, and audit
-history. Version 1 active sessions are permanently forfeited because the
-schema had no boot-bound elapsed timing. Version 1 unredeemed grants remain
-eligible for ordinary validation after trusted initialization. A failed
-migration rolls back to version 1.
+Opening schema version 1 or 2 validates the prior schema, policy, and SQLite
+integrity. Both paths upgrade to schema version 3 in one transaction.
+Version 1 active rewards lacked boot-bound elapsed limits and are forfeited
+with the existing migration cause. Version 2 active rewards lack a verified
+service shutdown history and are forfeited with the service safety cause.
+Migrations preserve grant identity, daily uniqueness, original wall and
+stored elapsed deadlines, terminal session states, unredeemed grants, clock
+baselines and faults, and existing audit history. The new service starts
+`UNINITIALIZED` and still requires trusted administration. A failed migration
+rolls back to the original version.
 
 Lifecycle triggers append events for issuance, redemption, grant expiry,
-session expiry, and forfeiture. Clock events record migration, initialization,
-fault reasons, and recovery. Clock-driven terminal events record their
-cause. A valid fault observation can have a wall time before redemption.
-Migration forfeitures and faults without a valid wall sample record a missing
-timestamp instead of an estimated time. Repeated observations of an already
-committed fault leave the audit history unchanged.
+session expiry, and forfeiture. Clock events record baseline migration,
+initialization, faults, and recovery. Service events record the startup
+reservation, verified start, trusted initialization or recovery, fault
+transitions, and clean shutdown. The marker and its service event commit
+together. Successful clock-validated service transitions include the wall
+observation and boot identifier. Forfeitures based on an unsafe service
+marker record their cause without estimating a clock timestamp. When a
+clock-fault transaction cannot commit, the recovered database can identify
+the unsafe termination but cannot reconstruct the lost clock fault reason
+from the marker. Repeated reads of a committed fault leave audit history intact.
 
-### Storage failures and deployment limits
-
-Database or transaction errors deny the request and suppress any success
-result. If Gosung detects a fault and the transaction fails, a process-wide
-latch for that database file denies subsequent authorization across its
-connections and retries the original lockdown before any further clock
-validation or recovery. Clock correction and reopening the file in the same
-process leave the latch in effect until commit. An incident that never
-committed cannot be recovered from that database after the process is lost.
-Keep authorization disabled at the service boundary, report the storage
-failure, and retry the lockdown in the detecting process once storage is
-available. A restart after losing that process requires an independent
-operator hold and reconciliation of the outstanding fault and rewards before
-serving authorization again.
+### Verification limits and next milestone
 
 The host kernel, clock sources, privileged administrator, trusted in-process
-callers, policy, and SQLite file and directory are within the trust boundary.
-Restricted members require access controls that keep those inputs, boot
-identifiers, and recovery capability out of their control. Compromised
-privileged components, fabricated trusted samples, and arbitrary database
-rollback are outside the threat model.
+callers, policy, and local SQLite file and directory are within the trust
+boundary. Restricted members must be kept away from those inputs and
+recovery capability. The design assumes cooperating service instances,
+trusted storage, and protection from privileged tampering and database
+rollback. Clock decisions reflect observations taken inside transactions.
 
-Tests use synthetic observations to simulate suspension, time adjustments,
-reboots, and ordering across independent connections. The Linux provider test
-only reads the host clocks and boot identifier. Actual live host suspend and
-reboot behavior and long-running NTP compatibility remain unverified.
-Power loss, abrupt process termination with a hot journal, physical storage
-failures, and network filesystems also remain unverified.
+Tests use synthetic observations and temporary databases. The Linux provider
+test reads the host clocks and boot identifier. Subprocess tests use
+`SIGKILL` to verify kernel lock release and restart behavior after failed
+clock persistence and an interrupted recovery commit. Quiescence tests use
+an internal synthetic implementation. Physical power loss, hot-journal
+timing, physical storage failure, live workload termination, host suspend and
+reboot, extended NTP behavior, and network filesystems remain unverified.
 
-Clock decisions reflect the observation made inside a request. Continuous
-monitoring, independent resource watchdogs, and resource termination require
-later deployment work, along with protected administration and authenticated
-integration. Phase 3B provides the clock and durable lifecycle core.
+The next milestone adds protected local administration and `gosungctl`, with
+Linux peer-credential checks and a bounded, versioned protocol. Resource
+enrollment, independent watchdogs, lease issuance and renewal, and live
+enforcement remain follow-on work.

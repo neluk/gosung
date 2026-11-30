@@ -35,6 +35,29 @@ func migrateSQLiteV1(tx *sql.Tx) error {
 	}, lifecycleGrantTriggers)
 }
 
+func migrateSQLiteV2(tx *sql.Tx) error {
+	if err := execSchema(tx, []string{
+		`CREATE TEMP TABLE prior_grants AS SELECT * FROM grants`,
+		`CREATE TEMP TABLE prior_events AS SELECT * FROM lifecycle_events`,
+		`DROP TABLE lifecycle_events`,
+		`DROP TABLE grants`,
+		grantsTableV3,
+		eventsTableV3,
+		`INSERT INTO grants SELECT * FROM prior_grants`,
+		`INSERT INTO lifecycle_events SELECT * FROM prior_events`,
+		`DROP TABLE prior_events`,
+		`DROP TABLE prior_grants`,
+		serviceEventsTable,
+		serviceSafetyTable,
+	}, lifecycleGrantTriggers); err != nil {
+		return err
+	}
+	if err := forfeitServiceSessions(tx); err != nil {
+		return err
+	}
+	return initializeSafety(tx, safetyMigrated)
+}
+
 func execSchema(tx *sql.Tx, groups ...[]string) error {
 	for _, statements := range groups {
 		for _, statement := range statements {

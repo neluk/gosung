@@ -164,6 +164,12 @@ func (s *DurableStore) RecoverClock() error {
 type clockWork func(*sql.Tx, clockView) (decision, failure error)
 
 func (s *sqliteStore) withClock(recoverClock bool, work clockWork) error {
+	return s.withClockPrepared(recoverClock, nil, work)
+}
+
+// prepare runs inside the immediate transaction before either clock validation
+// or a trusted baseline transition. Work shares that transaction and sample.
+func (s *sqliteStore) withClockPrepared(recoverClock bool, prepare func(*sql.Tx) error, work clockWork) error {
 	guardHeld := false
 	defer func() {
 		if guardHeld {
@@ -172,6 +178,11 @@ func (s *sqliteStore) withClock(recoverClock bool, work clockWork) error {
 	}()
 	faultCommitted := false
 	err := s.transact(func(tx *sql.Tx) (error, error) {
+		if prepare != nil {
+			if err := prepare(tx); err != nil {
+				return nil, err
+			}
+		}
 		// SQLite serializes writers before sampling. Hold the process latch
 		// through commit so the next transaction observes any uncommitted fault.
 		s.guard.mu.Lock()
@@ -229,7 +240,13 @@ func (s *sqliteStore) withClock(recoverClock bool, work clockWork) error {
 			if state.kind == "fault" {
 				kind = "recovered"
 			}
-			return nil, saveClockTransition(tx, kind, "", &sample, sample)
+			if err := saveClockTransition(tx, kind, "", &sample, sample); err != nil {
+				return nil, err
+			}
+			if work != nil {
+				return work(tx, clockView{Observation: sample, baseline: sample, wallHigh: sample.Wall})
+			}
+			return nil, nil
 		}
 
 		fault := detectClockFault(state, sample, sampleErr)
@@ -241,7 +258,7 @@ func (s *sqliteStore) withClock(recoverClock bool, work clockWork) error {
 		if sample.Wall.After(wallHigh) {
 			wallHigh = sample.Wall
 		}
-		if recoverClock {
+		if recoverClock && work == nil {
 			return ErrClockHealthy, updateClockHighWater(tx, state.last, sample, wallHigh)
 		}
 		var decision error

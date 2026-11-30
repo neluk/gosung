@@ -3,13 +3,14 @@ package lifecycle
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"sync"
 
 	"gosung/internal/policy"
 )
 
-// DurableStore serializes SQLite reward transitions around trusted clock
-// observations. Construct it with OpenSQLite or OpenSQLiteWithClock.
+// DurableStore is the lower-level SQLite reward core. Use Service for
+// service-facing authorization.
 type DurableStore struct {
 	policy    policy.Policy
 	sqlite    *sqliteStore
@@ -42,9 +43,9 @@ func (s *DurableStore) IssueEligible(member, resource string) (GrantID, error) {
 		return GrantID{}, ErrDenied
 	}
 	var id GrantID
-	err := s.sqlite.withClock(false, func(tx *sql.Tx, sample clockView) (error, error) {
+	err := s.sqlite.withAccessClock(func(tx *sql.Tx, sample clockView) (error, error) {
 		var decision error
-		op := grantTransaction{tx: tx}
+		op := grantTransaction{tx: tx, store: s}
 		id, decision = issue(s.policy, op.update, member, resource, sample.Wall, &sample)
 		return decision, op.failure
 	})
@@ -99,6 +100,9 @@ func (s *DurableStore) Inspect(id GrantID, member, resource string) (Status, err
 		if err != nil {
 			return nil, err
 		}
+		if current != nil && s.sqlite.serviceOwned && !current.validPersisted(s.policy) {
+			return nil, errPersistedGrant
+		}
 		if current == nil || current.id != id || !current.valid(s.policy) {
 			return ErrDenied, nil
 		}
@@ -131,12 +135,12 @@ func (s *DurableStore) access(id GrantID, member, resource string, start bool, a
 		return Status{}, err
 	}
 	var status Status
-	err := s.sqlite.withClock(false, func(tx *sql.Tx, sample clockView) (error, error) {
+	err := s.sqlite.withAccessClock(func(tx *sql.Tx, sample clockView) (error, error) {
 		apply := action
 		if start {
 			apply = redeem(s.policy, &sample)
 		}
-		op := grantTransaction{tx: tx}
+		op := grantTransaction{tx: tx, store: s}
 		var decision error
 		status, decision = access(s.policy, op.update, id, member, resource, sample.Wall, &sample, apply)
 		return decision, op.failure
@@ -150,11 +154,29 @@ func (s *DurableStore) access(id GrantID, member, resource string, start bool, a
 
 type grantTransaction struct {
 	tx      *sql.Tx
+	store   *DurableStore
 	failure error
 }
 
 func (g *grantTransaction) update(key memberDay, edit grantEdit) error {
-	decision, failure := updateGrant(g.tx, key, edit)
+	decision, failure := g.apply(key, edit)
 	g.failure = failure
 	return decision
+}
+
+func (g *grantTransaction) apply(key memberDay, edit grantEdit) (decision, failure error) {
+	before, err := loadGrant(g.tx, key)
+	if err != nil {
+		return nil, fmt.Errorf("load grant: %w", err)
+	}
+	if before != nil && g.store != nil && g.store.sqlite.serviceOwned && !before.validPersisted(g.store.policy) {
+		return nil, errPersistedGrant
+	}
+	next, decision := edit(before)
+	if next != nil && (before == nil || *next != *before) {
+		if err := saveGrant(g.tx, next, before == nil); err != nil {
+			return nil, fmt.Errorf("save grant: %w", err)
+		}
+	}
+	return decision, nil
 }

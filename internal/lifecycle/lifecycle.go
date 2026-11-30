@@ -100,6 +100,7 @@ const (
 	terminalElapsed   = "elapsed"
 	terminalFault     = "clock_fault"
 	terminalMigration = "migration"
+	terminalService   = "service_safety"
 )
 
 var errInvalidTiming = errors.New("invalid session clock timing")
@@ -394,6 +395,9 @@ func (g *grant) valid(p policy.Policy) bool {
 			}
 			if g.clockTerminal == terminalMigration {
 				return g.terminalAt.IsZero() && g.bootID == ""
+			}
+			if g.clockTerminal == terminalService {
+				return g.terminalAt.IsZero() && g.validElapsed()
 			}
 			return !g.terminalAt.IsZero() && !g.terminalAt.Before(g.redeemedAt) &&
 				!ended && g.terminalAt.Before(g.deadline)

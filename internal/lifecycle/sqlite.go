@@ -33,6 +33,8 @@ type sqliteStore struct {
 	schemaCookie int
 	clock        clock.Source
 	guard        *clockGuard
+	serviceOwned bool
+	running      safetyMarker // Set by the Service while its operation mutex is held.
 }
 
 // OpenSQLite opens a lifecycle database at path or initializes a new file if
@@ -42,7 +44,7 @@ func OpenSQLite(path string, p policy.Policy) (*DurableStore, error) {
 }
 
 // OpenSQLiteWithClock supplies a trusted clock source to the durable lifecycle.
-// Existing version 1 databases are upgraded before they can be used.
+// This is a lower-level API. Service callers must use the Service boundary.
 func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*DurableStore, error) {
 	if source == nil {
 		return nil, ErrInvalidInput
@@ -61,12 +63,11 @@ func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*Du
 
 	f, err := os.OpenFile(absolute, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	created := err == nil
-	switch {
-	case created:
+	if created {
 		if err := f.Close(); err != nil {
 			return nil, fmt.Errorf("%w: close new SQLite file: %w", ErrStorage, err)
 		}
-	case !errors.Is(err, os.ErrExist):
+	} else if !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("%w: create SQLite file: %w", ErrStorage, err)
 	}
 	file, err := os.Stat(absolute)
@@ -76,7 +77,21 @@ func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*Du
 	if !file.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: SQLite path is not a regular file", ErrStorage)
 	}
+	store, err := openSQLiteFile(absolute, file, identity, p, source, created, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.CheckClock(); err != nil && !errors.Is(err, ErrClockFault) &&
+		!errors.Is(err, ErrClockUninitialized) {
+		store.Close()
+		return nil, err
+	}
+	return store, nil
+}
 
+func openSQLiteFile(absolute string, file os.FileInfo, identity string, p policy.Policy, source clock.Source,
+	created, serviceOwned bool,
+) (*DurableStore, error) {
 	uri := url.URL{Scheme: "file", Path: absolute}
 	uri.RawQuery = url.Values{
 		"mode":                      {"rw"},
@@ -94,19 +109,13 @@ func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*Du
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity, clock: source}
+	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity, clock: source, serviceOwned: serviceOwned}
 	if err := storage.initialize(created); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%w: initialize SQLite: %w", ErrStorage, err)
 	}
 	storage.guard = acquireClockGuard(file)
-	store := &DurableStore{policy: p, sqlite: storage}
-	if err := store.CheckClock(); err != nil && !errors.Is(err, ErrClockFault) &&
-		!errors.Is(err, ErrClockUninitialized) {
-		store.Close()
-		return nil, err
-	}
-	return store, nil
+	return &DurableStore{policy: p, sqlite: storage}, nil
 }
 
 func (s *sqliteStore) initialize(created bool) error {
@@ -134,8 +143,15 @@ func (s *sqliteStore) initialize(created bool) error {
 		if _, err := tx.Exec("INSERT INTO clock_state (id) VALUES (1)"); err != nil {
 			return err
 		}
-	case version == 1:
-		if err := verifyLifecycleSchema(tx, lifecycleSchemaV1); err != nil {
+		if err := initializeSafety(tx, safetyCreated); err != nil {
+			return err
+		}
+	case version == 1 || version == 2:
+		priorSchema := lifecycleSchemaV2
+		if version == 1 {
+			priorSchema = lifecycleSchemaV1
+		}
+		if err := verifyLifecycleSchema(tx, priorSchema); err != nil {
 			return err
 		}
 		if err := s.verifyPolicy(tx); err != nil {
@@ -144,7 +160,12 @@ func (s *sqliteStore) initialize(created bool) error {
 		if err := verifySQLiteIntegrity(tx); err != nil {
 			return err
 		}
-		if err := migrateSQLiteV1(tx); err != nil {
+		if version == 1 {
+			if err := migrateSQLiteV1(tx); err != nil {
+				return err
+			}
+		}
+		if err := migrateSQLiteV2(tx); err != nil {
 			return err
 		}
 	case version != lifecycleSchemaVersion:
@@ -271,7 +292,11 @@ func (s *sqliteStore) verifyPolicy(tx *sql.Tx) error {
 }
 
 func (s *sqliteStore) verifyDatabase(tx *sql.Tx) error {
-	if err := verifyJournalMode(tx); err != nil {
+	verifySettings := verifyJournalMode
+	if s.serviceOwned {
+		verifySettings = verifySQLiteSettings
+	}
+	if err := verifySettings(tx); err != nil {
 		return err
 	}
 	var version, cookie int
@@ -323,20 +348,6 @@ func (s *sqliteStore) transact(work func(*sql.Tx) (decision, failure error)) err
 		return fmt.Errorf("%w: check lifecycle database file after commit: %w", ErrStorage, err)
 	}
 	return decision
-}
-
-func updateGrant(tx *sql.Tx, key memberDay, edit grantEdit) (decision, failure error) {
-	before, err := loadGrant(tx, key)
-	if err != nil {
-		return nil, fmt.Errorf("load grant: %w", err)
-	}
-	next, decision := edit(before)
-	if next != nil && (before == nil || *next != *before) {
-		if err := saveGrant(tx, next, before == nil); err != nil {
-			return nil, fmt.Errorf("save grant: %w", err)
-		}
-	}
-	return decision, nil
 }
 
 // Count both present and matching events. The event primary key and the

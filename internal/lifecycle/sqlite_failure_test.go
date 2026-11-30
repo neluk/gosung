@@ -27,7 +27,7 @@ func TestSQLiteRejectsInvalidDatabase(t *testing.T) {
 	}{
 		{"existing empty file", []byte{}, "unsupported lifecycle schema version 0"},
 		{"non-SQLite file", []byte("preserve invalid database contents"), "not a database"},
-		{"future schema", nil, "unsupported lifecycle schema version 3"},
+		{"future schema", nil, "unsupported lifecycle schema version 4"},
 		{"missing trigger", nil, "incomplete lifecycle schema"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -39,7 +39,7 @@ func TestSQLiteRejectsInvalidDatabase(t *testing.T) {
 			} else {
 				s := openSQLiteTest(t, path)
 				if tt.name == "future schema" {
-					execSQLiteTest(t, s, "PRAGMA user_version = 3")
+					execSQLiteTest(t, s, "PRAGMA user_version = 4")
 				} else {
 					execSQLiteTest(t, s, "DROP TRIGGER grants_forward_only")
 				}
