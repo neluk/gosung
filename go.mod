@@ -1,4 +1,4 @@
-module togal-enforcement-test
+module gosung
 
 go 1.25.14
 
