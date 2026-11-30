@@ -314,6 +314,9 @@ func TestInvalidRequestsFailClosed(t *testing.T) {
 		t.Fatalf("duplicate before issuance error = %v", err)
 	}
 	checkStatus(t, statusAt(t, s, id, at), lifecycle.GrantIssued, lifecycle.SessionNone, time.Time{}, time.Time{}, 0)
+	redeem(t, s, id, at)
+	checkDenied(t, s, id, member, resource, at.AddDate(0, 0, -1), lifecycle.ErrDenied)
+	checkStatus(t, statusAt(t, s, id, at), lifecycle.GrantRedeemed, lifecycle.SessionActive, at, at.Add(30*time.Minute), 30*time.Minute)
 	for _, uninitialized := range []*lifecycle.Store{{}, nil} {
 		if _, err := uninitialized.IssueEligible(member, resource, at); err == nil {
 			t.Fatal("uninitialized store issued a grant")

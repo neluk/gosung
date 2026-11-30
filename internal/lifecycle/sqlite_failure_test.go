@@ -12,7 +12,7 @@ import (
 	"github.com/mattn/go-sqlite3"
 )
 
-func execSQLiteTest(t *testing.T, s *Store, statement string, args ...any) {
+func execSQLiteTest(t *testing.T, s *sqliteTimedStore, statement string, args ...any) {
 	t.Helper()
 	if _, err := s.sqlite.db.Exec(statement, args...); err != nil {
 		t.Fatal(err)
@@ -27,7 +27,7 @@ func TestSQLiteRejectsInvalidDatabase(t *testing.T) {
 	}{
 		{"existing empty file", []byte{}, "unsupported lifecycle schema version 0"},
 		{"non-SQLite file", []byte("preserve invalid database contents"), "not a database"},
-		{"future schema", nil, "unsupported lifecycle schema version 2"},
+		{"future schema", nil, "unsupported lifecycle schema version 3"},
 		{"missing trigger", nil, "incomplete lifecycle schema"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -39,7 +39,7 @@ func TestSQLiteRejectsInvalidDatabase(t *testing.T) {
 			} else {
 				s := openSQLiteTest(t, path)
 				if tt.name == "future schema" {
-					execSQLiteTest(t, s, "PRAGMA user_version = 2")
+					execSQLiteTest(t, s, "PRAGMA user_version = 3")
 				} else {
 					execSQLiteTest(t, s, "DROP TRIGGER grants_forward_only")
 				}
@@ -146,18 +146,20 @@ func TestSQLiteMissingOrInconsistentState(t *testing.T) {
 	at := sqliteLocal(12, 0)
 	for _, tt := range []struct {
 		name   string
-		change func(*testing.T, *Store, GrantID)
+		change func(*testing.T, *sqliteTimedStore, GrantID)
 	}{
-		{"no grant", func(t *testing.T, s *Store, id GrantID) {}},
-		{"missing audit event", func(t *testing.T, s *Store, id GrantID) {
+		{"no grant", func(t *testing.T, s *sqliteTimedStore, id GrantID) {}},
+		{"missing audit event", func(t *testing.T, s *sqliteTimedStore, id GrantID) {
 			sqliteIssue(t, s, at)
 			sqliteRedeem(t, s, id, at)
 			execSQLiteTest(t, s, "DELETE FROM lifecycle_events WHERE kind = 'redeemed'")
 		}},
-		{"deadline conflicts with policy", func(t *testing.T, s *Store, id GrantID) {
+		{"deadline conflicts with policy", func(t *testing.T, s *sqliteTimedStore, id GrantID) {
 			sqliteIssue(t, s, at)
 			execSQLiteTest(t, s, `UPDATE grants SET grant_state = 'redeemed', session_state = 'active',
-				redeemed_at = ?, deadline = ? WHERE member = ?`, encodeTime(at), encodeTime(at.Add(time.Minute)), id.Member)
+				redeemed_at = ?, deadline = ?, boot_id = ?, boot_started = ?, boot_deadline = ? WHERE member = ?`,
+				encodeTime(at), encodeTime(at.Add(time.Minute)), syntheticBootID,
+				syntheticSample(at).BootBefore, syntheticSample(at).BootBefore+time.Minute, id.Member)
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -206,7 +208,7 @@ func TestSQLiteAuditFailureRollsBackTransition(t *testing.T) {
 	if got := sqliteStatus(t, second, id, at); got != (Status{Grant: GrantIssued, Session: SessionNone}) {
 		t.Fatalf("failed redemption consumed grant: %+v", got)
 	}
-	assertSQLiteEvents(t, second, id, map[string]time.Time{"issued": at})
+	assertSQLiteEvents(t, second.sqlite.db, id, map[string]time.Time{"issued": at})
 	if got := sqliteRedeem(t, second, id, at); got.Session != SessionActive {
 		t.Fatalf("redemption retry after failed transaction = %+v", got)
 	}
@@ -241,7 +243,7 @@ func TestSQLiteCommitFailureRollsBackStateAndAudit(t *testing.T) {
 	if got := sqliteStatus(t, s, id, at); got != (Status{Grant: GrantIssued, Session: SessionNone}) {
 		t.Fatalf("failed commit consumed grant: %+v", got)
 	}
-	assertSQLiteEvents(t, s, id, map[string]time.Time{"issued": at})
+	assertSQLiteEvents(t, s.sqlite.db, id, map[string]time.Time{"issued": at})
 	if got := sqliteRedeem(t, s, id, at); got.Session != SessionActive {
 		t.Fatalf("recovered redemption = %+v", got)
 	}

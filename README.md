@@ -22,7 +22,7 @@ go test -race ./internal/lifecycle -run '^Test(SQLite)?Concurrent' -count=100
 go test -cover ./...
 go vet ./...
 go run .
-gofmt -l internal/policy internal/lifecycle
+gofmt -l internal/policy internal/lifecycle internal/clock
 git diff --check
 ```
 
@@ -77,8 +77,8 @@ denied. A new date requires fresh eligibility and explicit redemption.
 | `issued` | `none` | Trusted issuance records eligibility without starting the timer. |
 | `redeemed` | `active` | Explicit redemption before cutoff starts the session immediately. |
 | `expired` | `none` | The local day ends before redemption. |
-| `redeemed` | `expired` | The session reaches its deadline or the local day ends. |
-| `redeemed` | `forfeited` | The member voluntarily terminates an active session. |
+| `redeemed` | `expired` | The session reaches either deadline or the local day ends. |
+| `redeemed` | `forfeited` | The member terminates the session, a clock fault occurs, or migration finds an unverifiable active session. |
 
 An active redemption retry returns the original redemption instant and deadline.
 Admission requires a matching grant, authenticated member, and requested
@@ -88,81 +88,175 @@ when the matching record is accessed. Disconnecting has no state transition.
 Reconnecting uses the same admission check and the original deadline. Expiry and
 forfeiture are terminal, and repeated termination preserves the terminal state.
 
-Both stores use the same lifecycle and policy code. `lifecycle.New` keeps
-records in memory and serializes operations with a mutex. Use
-`lifecycle.OpenSQLite(path, policy)` and `Close` for a durable store.
+Both stores use the same lifecycle and policy code. `lifecycle.New` provides a
+deterministic in-memory store with trusted time inputs. `lifecycle.OpenSQLite`
+provides the durable store with native clock sampling. Durable issuance,
+redemption, status, admission, and termination take no timestamp argument.
+`OpenSQLiteWithClock` accepts a trusted in-process source for deterministic tests.
+
+## Durable clock security
+
+### Trusted clock and cumulative tolerance
+
+Before a durable store can grant access, trusted internal administration calls
+`RecoverClock` to establish its first baseline. A baseline records a realtime
+instant, a Linux boot identifier, and a bracket of `CLOCK_BOOTTIME` readings.
+The host timezone and the configured policy timezone are independent.
+
+The Linux provider reads and validates the contents of
+`/proc/sys/kernel/random/boot_id`. In a single native call it reads
+`CLOCK_BOOTTIME`, then `CLOCK_REALTIME`, then `CLOCK_BOOTTIME` again. A
+bracket may span up to one millisecond. The provider retries up to three
+attempts when scheduling or suspend makes the bracket too wide. Source errors,
+malformed values, and exhausted retries fail closed.
+
+For each validated observation, Gosung compares the observed wall time with
+the baseline wall time plus the difference between the two bracket midpoints.
+A deviation of exactly two seconds in either direction is allowed. A greater
+deviation triggers lockdown. The midpoint estimate has up to half a bracket
+of uncertainty per observation, or about one millisecond across the two
+observations. The two-second prototype allowance still needs extended
+validation under real-world NTP synchronization.
+
+Gosung keeps the baseline fixed and persists the latest valid elapsed
+observation separately. Decreasing or otherwise inconsistent observations
+trigger lockdown. It also retains the highest validated wall time since
+initialization or recovery so that a tolerated rollback cannot regain
+reported time or reopen a cutoff, deadline, or day boundary already observed
+within that baseline.
+
+### Wall and elapsed deadlines
+
+Redemption stores the original wall deadline and an immutable elapsed deadline
+bound to the current boot. The elapsed deadline is the earlier endpoint of
+the redemption bracket plus the original wall-time allowance. Access checks
+use the later endpoint of the current bracket. These choices can shorten a
+reward by the sampling uncertainty and prevent the bracket from adding time.
+A very short allowance can run out within the bracket, in which case
+redemption is denied without consuming the grant.
+
+An active reward expires at either deadline or when its policy-local day
+ends. Forward wall movement can shorten access. Backward wall movement cannot
+increase remaining time. `CLOCK_BOOTTIME` includes suspended time. After a
+normal resume, the next request reconciles deadlines against the elapsed
+suspension before granting access.
+
+### Lockdown and recovery
+
+A fault immediately denies authorization. The same SQLite transaction records
+lockdown, permanently forfeits all active sessions, and appends their audit
+events. The forfeited rows retain their original deadlines and consumed daily
+keys. Unredeemed grants retain their original dates and timestamps. Lockdown
+denies issuance, redemption, admission, and authorization-bearing status.
+`ClockStatus` reports clock state and `Inspect` reports persisted grant
+state with zero remaining time. A scoped termination retry can retrieve a
+terminal session during durable lockdown.
+
+Opening an initialized store checks its clock continuity. A same-boot service
+restart can recover an active session when the clock validates, both original
+deadlines remain in the future, and the grant still satisfies the policy. A
+different boot identifier triggers durable lockdown and forfeiture, even when
+the new boot's wall time looks correct. A fault survives service restart,
+clock correction, and further reboots. A fresh or migrated database stays
+closed to authorization until its first trusted initialization.
+
+Trusted internal code calls `RecoverClock` after verifying the host clock.
+The operation samples the clock itself and requires a valid observation. It
+establishes a new baseline and records the transition. A healthy baseline
+cannot be replaced by a recovery call. If recovery discovers a fresh fault,
+that call records the fault and a subsequent explicit call can recover.
+Recovered access requires ordinary grant checks, including the original
+policy-local day and cutoff. Recovery preserves consumption and terminal
+states and creates zero grants. The protected administrator interface is a
+Phase 4 requirement.
 
 ## SQLite storage
 
 Use a dedicated path in a trusted, writable local directory. Gosung creates a
-missing file exclusively with mode `0600` and initializes schema version 1
-and the policy metadata in one transaction. An existing file must have the
-supported `PRAGMA user_version`, schema definitions, and policy identity.
-Opening runs SQLite integrity and foreign key checks. Initialization failures
-may leave the newly created file at the path for inspection. A concurrent
-opener that encounters the file before initialization commits can retry.
+missing file exclusively with mode `0600` and initializes schema version 2
+and the policy metadata in one transaction. An existing file must have a
+supported `PRAGMA user_version`, matching schema definitions, and the
+configured policy identity. Opening runs SQLite integrity and foreign key
+checks. Initialization failures may leave the newly created file for
+inspection. An opener that encounters the file before initialization commits
+can retry.
 
-- The grant ID is the member, resource, and policy-local date. The primary
-  key is the member and date, so resources share one reward on any given date.
-  Each grant row stores issuance time, the absolute local-day boundary, and
-  zero or one session. Redemption updates that row with the original
-  redemption instant and deadline.
+The policy identity includes the configured timezone name, reward duration,
+and cutoff. Opening with a different timezone name is rejected, including an
+equivalent alias. Gosung checks a grant's stored local day, day boundary, and
+deadline against the policy. Keep the available IANA timezone data stable for
+a database, since Go's rules can change independently of the policy identity.
+
+- The member and policy-local date form the primary key. The same daily key
+  covers all resources. Grant identity, issuance time, and day boundary are
+  immutable. Redemption also makes the redemption instant, original wall
+  deadline, boot identifier, and elapsed deadline immutable.
 - Strict tables, checks, foreign keys, and triggers enforce record shape and
-  forward-only transitions. Grant identity, ownership, issuance time, and
-  day boundary are immutable. After redemption the redemption instant and
-  deadline are also immutable. Terminal rows retain the transition and the
-  observation time, and continue to occupy the daily key.
-- Timestamps store signed Unix seconds and nanoseconds in an ordered binary
-  representation. SQLite status snapshots return redemption and deadline
-  instants in UTC.
-- Each operation starts `BEGIN IMMEDIATE` before reading the record. Competing
-  writers on independent connections serialize in SQLite. Admission uses
-  this transaction to validate the matching durable record and reconcile
-  expiry. The result is returned after commit. Busy, commit, and other storage
-  errors fail closed, as do a changed database file or schema and an
-  inconsistent matching record.
+  forward-only transitions. Timestamps use signed Unix seconds and nanoseconds
+  in an ordered binary representation. Durable snapshots report UTC instants.
+- A clock-sensitive transaction starts with `BEGIN IMMEDIATE`. It acquires the
+  SQLite writer lock before sampling so independent connections observe clock
+  and grant transitions in the same order. A decision becomes available after
+  commit. Advancing observations persist their high-water state to detect
+  reordering across connections and restart. An identical observation skips
+  the write, and diagnostic reads leave the state unchanged.
 
-Each open store uses one SQLite connection at a time with a private page cache.
-Gosung requires the `DELETE` rollback-journal mode and uses
-`synchronous=EXTRA` to sync the rollback journal and database when needed,
-including syncing the journal directory after journal deletion at commit.
+Each open store uses one connection at a time with a private page cache.
+Gosung requires `DELETE` rollback-journal mode and `synchronous=EXTRA`.
 SQLite waits up to five seconds per busy wait. The driver applies the busy
 timeout, foreign keys, check enforcement, recursive triggers, and synchronous
-mode to each connection. Open verifies these settings. Transactions also
-check the journal mode, schema version, schema change counter, and policy
-identity.
+mode to each connection. Opening verifies those settings. Transactions check
+journal mode, schema version, schema change counter, and policy identity.
 
-### Restart recovery and audit
+### Schema 1 migration and audit
 
-After a close and reopen, a matching active session has the remaining time
-until its original deadline. Expiry is reconciled on the first matching
-request that observes the elapsed deadline or ended local day. That request
-can commit expiry even if it denies redemption or admission. Once stored,
-expiry and forfeiture survive subsequent restarts. A new date can receive its
-own grant through fresh trusted eligibility.
+Opening a version 1 database validates its schema, policy, and integrity
+before migrating. Migration creates the clock tables and upgrades the grant
+tables in a single transaction. It preserves grant IDs, daily uniqueness,
+original redemption instants and wall deadlines, terminal states, and audit
+history. Version 1 active sessions are permanently forfeited because the
+schema had no boot-bound elapsed timing. Version 1 unredeemed grants remain
+eligible for ordinary validation after trusted initialization. A failed
+migration rolls back to version 1.
 
-The policy identity includes the configured timezone name, reward duration, and
-cutoff. Gosung rejects a different policy on the same database, including a
-different name for an equivalent timezone. It checks the stored local day, day
-boundary, and deadline against the loaded policy when using a record.
+Lifecycle triggers append events for issuance, redemption, grant expiry,
+session expiry, and forfeiture. Clock events record migration, initialization,
+fault reasons, and recovery. Clock-driven terminal events record their
+cause. A valid fault observation can have a wall time before redemption.
+Migration forfeitures and faults without a valid wall sample record a missing
+timestamp instead of an estimated time. Repeated observations of an already
+committed fault leave the audit history unchanged.
 
-SQLite triggers append an event in the same transaction as issuance,
-redemption, grant expiry, session expiry, or forfeiture. The event records
-the grant key, transition kind, and trusted observation time. Only those
-transitions append events, so retries preserve the existing event history.
+### Storage failures and deployment limits
 
-## Limitations and next milestone
+Database or transaction errors deny the request and suppress any success
+result. If Gosung detects a fault and the transaction fails, a process-wide
+latch for that database file denies subsequent authorization across its
+connections and retries the original lockdown before any further clock
+validation or recovery. Clock correction and reopening the file in the same
+process leave the latch in effect until commit. An incident that never
+committed cannot be recovered from that database after the process is lost.
+Keep authorization disabled at the service boundary, report the storage
+failure, and retry the lockdown in the detecting process once storage is
+available. A restart after losing that process requires an independent
+operator hold and reconciliation of the outstanding fault and rewards before
+serving authorization again.
 
-Phase 3A tests restart recovery with trusted time inputs. Callers supply
-authenticated member identities and trusted time. Host clock rollback, forward
-jumps, and suspend behavior are outside this milestone. Keep the IANA timezone
-data stable for a database. Go uses its available IANA rules, whose version
-can change independently of the stored policy identity.
+The host kernel, clock sources, privileged administrator, trusted in-process
+callers, policy, and SQLite file and directory are within the trust boundary.
+Restricted members require access controls that keep those inputs, boot
+identifiers, and recovery capability out of their control. Compromised
+privileged components, fabricated trusted samples, and arbitrary database
+rollback are outside the threat model.
 
-Tests cover close and reopen, connection contention, rejected database files,
-and injected statement and commit failures. Power loss, abrupt process
-termination with a hot journal, real disk or filesystem faults, and behavior
-on network filesystems remain unverified.
+Tests use synthetic observations to simulate suspension, time adjustments,
+reboots, and ordering across independent connections. The Linux provider test
+only reads the host clocks and boot identifier. Actual live host suspend and
+reboot behavior and long-running NTP compatibility remain unverified.
+Power loss, abrupt process termination with a hot journal, physical storage
+failures, and network filesystems also remain unverified.
 
-The next milestone is clock-anomaly handling. Protected administration
-and live resource enforcement are separate milestones.
+Clock decisions reflect the observation made inside a request. Continuous
+monitoring, independent resource watchdogs, and resource termination require
+later deployment work, along with protected administration and authenticated
+integration. Phase 3B provides the clock and durable lifecycle core.

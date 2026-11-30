@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 
+	"gosung/internal/clock"
 	"gosung/internal/policy"
 )
 
@@ -30,12 +31,22 @@ type sqliteStore struct {
 	file         os.FileInfo
 	identity     string
 	schemaCookie int
+	clock        clock.Source
+	guard        *clockGuard
 }
 
 // OpenSQLite opens a lifecycle database at path or initializes a new file if
-// the path is absent. Existing files must already have the supported schema
-// and the supplied policy. Close the returned store when finished.
-func OpenSQLite(path string, p policy.Policy) (*Store, error) {
+// the path is absent. It uses the native host clock.
+func OpenSQLite(path string, p policy.Policy) (*DurableStore, error) {
+	return OpenSQLiteWithClock(path, p, clock.Native{})
+}
+
+// OpenSQLiteWithClock supplies a trusted clock source to the durable lifecycle.
+// Existing version 1 databases are upgraded before they can be used.
+func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*DurableStore, error) {
+	if source == nil {
+		return nil, ErrInvalidInput
+	}
 	identity, err := p.StorageIdentity()
 	if err != nil {
 		return nil, err
@@ -83,21 +94,19 @@ func OpenSQLite(path string, p policy.Policy) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity}
+	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity, clock: source}
 	if err := storage.initialize(created); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%w: initialize SQLite: %w", ErrStorage, err)
 	}
-	return &Store{policy: p, sqlite: storage}, nil
-}
-
-// Close releases the SQLite connection. A closed SQLite store denies access.
-// Close has no effect on an in-memory store.
-func (s *Store) Close() error {
-	if s == nil || s.sqlite == nil {
-		return nil
+	storage.guard = acquireClockGuard(file)
+	store := &DurableStore{policy: p, sqlite: storage}
+	if err := store.CheckClock(); err != nil && !errors.Is(err, ErrClockFault) &&
+		!errors.Is(err, ErrClockUninitialized) {
+		store.Close()
+		return nil, err
 	}
-	return s.sqlite.db.Close()
+	return store, nil
 }
 
 func (s *sqliteStore) initialize(created bool) error {
@@ -114,23 +123,41 @@ func (s *sqliteStore) initialize(created bool) error {
 	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if created && version == 0 {
-		for _, definition := range lifecycleSchema {
-			if _, err := tx.Exec(definition); err != nil {
-				return err
-			}
+	switch {
+	case created && version == 0:
+		if err := execSchema(tx, lifecycleSchema); err != nil {
+			return err
 		}
 		if _, err := tx.Exec("INSERT INTO lifecycle_policy (id, identity) VALUES (1, ?)", s.identity); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("INSERT INTO clock_state (id) VALUES (1)"); err != nil {
+			return err
+		}
+	case version == 1:
+		if err := verifyLifecycleSchema(tx, lifecycleSchemaV1); err != nil {
+			return err
+		}
+		if err := s.verifyPolicy(tx); err != nil {
+			return err
+		}
+		if err := verifySQLiteIntegrity(tx); err != nil {
+			return err
+		}
+		if err := migrateSQLiteV1(tx); err != nil {
+			return err
+		}
+	case version != lifecycleSchemaVersion:
+		return fmt.Errorf("unsupported lifecycle schema version %d", version)
+	}
+
+	if version != lifecycleSchemaVersion {
 		// SQLite PRAGMA assignments do not accept bound parameters.
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", lifecycleSchemaVersion)); err != nil {
 			return err
 		}
-	} else if version != lifecycleSchemaVersion {
-		return fmt.Errorf("unsupported lifecycle schema version %d", version)
 	}
-	if err := verifyLifecycleSchema(tx); err != nil {
+	if err := verifyLifecycleSchema(tx, lifecycleSchema); err != nil {
 		return err
 	}
 	if err := s.verifyPolicy(tx); err != nil {
@@ -184,9 +211,9 @@ func verifySQLiteSettings(tx *sql.Tx) error {
 	return nil
 }
 
-func verifyLifecycleSchema(tx *sql.Tx) error {
-	expected := make(map[string]bool, len(lifecycleSchema))
-	for _, definition := range lifecycleSchema {
+func verifyLifecycleSchema(tx *sql.Tx, definitions []string) error {
+	expected := make(map[string]bool, len(definitions))
+	for _, definition := range definitions {
 		expected[definition] = true
 	}
 	rows, err := tx.Query("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
@@ -271,7 +298,9 @@ func (s *sqliteStore) verifyFile() error {
 	return nil
 }
 
-func (s *sqliteStore) update(key memberDay, edit grantEdit) error {
+// transact publishes a decision only after a successful commit. A decision
+// can be a denial that still commits expiry or a clock fault.
+func (s *sqliteStore) transact(work func(*sql.Tx) (decision, failure error)) error {
 	if err := s.verifyFile(); err != nil {
 		return fmt.Errorf("%w: check lifecycle database file: %w", ErrStorage, err)
 	}
@@ -283,18 +312,10 @@ func (s *sqliteStore) update(key memberDay, edit grantEdit) error {
 	if err := s.verifyDatabase(tx); err != nil {
 		return fmt.Errorf("%w: verify lifecycle database: %w", ErrStorage, err)
 	}
-
-	before, err := loadGrant(tx, key)
+	decision, err := work(tx)
 	if err != nil {
-		return fmt.Errorf("%w: load grant: %w", ErrStorage, err)
+		return fmt.Errorf("%w: lifecycle transaction: %w", ErrStorage, err)
 	}
-	next, decision := edit(before)
-	if next != nil && (before == nil || *next != *before) {
-		if err := saveGrant(tx, next, before == nil); err != nil {
-			return fmt.Errorf("%w: save grant: %w", ErrStorage, err)
-		}
-	}
-	// Expiry can accompany a denial. Publish the decision only after commit.
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: commit lifecycle transaction: %w", ErrStorage, err)
 	}
@@ -304,18 +325,32 @@ func (s *sqliteStore) update(key memberDay, edit grantEdit) error {
 	return decision
 }
 
+func updateGrant(tx *sql.Tx, key memberDay, edit grantEdit) (decision, failure error) {
+	before, err := loadGrant(tx, key)
+	if err != nil {
+		return nil, fmt.Errorf("load grant: %w", err)
+	}
+	next, decision := edit(before)
+	if next != nil && (before == nil || *next != *before) {
+		if err := saveGrant(tx, next, before == nil); err != nil {
+			return nil, fmt.Errorf("save grant: %w", err)
+		}
+	}
+	return decision, nil
+}
+
 // Count both present and matching events. The event primary key and the
 // expected count together detect missing, unexpected, or inconsistent events.
 const readGrant = `
 	SELECT g.resource, g.issued_at, g.midnight, g.grant_state, g.session_state,
-		g.redeemed_at, g.deadline, g.terminal_at,
+		g.redeemed_at, g.deadline, g.terminal_at, g.boot_id, g.boot_started, g.boot_deadline, g.clock_terminal,
 		count(e.kind),
 		count(CASE WHEN
 			(e.kind = 'issued' AND e.occurred_at = g.issued_at)
 			OR (e.kind = 'redeemed' AND e.occurred_at = g.redeemed_at)
 			OR (e.kind = 'grant_expired' AND g.grant_state = 'expired' AND e.occurred_at = g.terminal_at)
-			OR (e.kind = 'session_expired' AND g.session_state = 'expired' AND e.occurred_at = g.terminal_at)
-			OR (e.kind = 'forfeited' AND g.session_state = 'forfeited' AND e.occurred_at = g.terminal_at)
+			OR (e.kind = 'session_expired' AND g.session_state = 'expired' AND e.occurred_at IS g.terminal_at AND e.clock_terminal IS g.clock_terminal)
+			OR (e.kind = 'forfeited' AND g.session_state = 'forfeited' AND e.occurred_at IS g.terminal_at AND e.clock_terminal IS g.clock_terminal)
 		THEN 1 END)
 	FROM grants g
 	LEFT JOIN lifecycle_events e ON e.member = g.member AND e.reward_day = g.reward_day
@@ -326,9 +361,11 @@ func loadGrant(tx *sql.Tx, key memberDay) (*grant, error) {
 	g := grant{id: GrantID{Member: key.member, Day: key.day}}
 	var issued, midnight, redeemed, deadline, terminal []byte
 	var events, matching, expected int
+	var bootID, clockTerminal sql.NullString
+	var bootStart, bootEnd sql.NullInt64
 	err := tx.QueryRow(readGrant, key.member, rewardDay(key)).Scan(
 		&g.id.Resource, &issued, &midnight, &g.state, &g.session, &redeemed, &deadline, &terminal,
-		&events, &matching,
+		&bootID, &bootStart, &bootEnd, &clockTerminal, &events, &matching,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -340,7 +377,7 @@ func loadGrant(tx *sql.Tx, key memberDay) (*grant, error) {
 	if redeemed != nil {
 		expected++
 	}
-	if terminal != nil {
+	if g.state == GrantExpired || g.session == SessionExpired || g.session == SessionForfeited {
 		expected++
 	}
 	if events != expected || matching != expected {
@@ -357,6 +394,8 @@ func loadGrant(tx *sql.Tx, key memberDay) (*grant, error) {
 			return nil, err
 		}
 	}
+	g.bootID, g.bootStarted, g.bootDeadline = bootID.String, time.Duration(bootStart.Int64), time.Duration(bootEnd.Int64)
+	g.clockTerminal = clockTerminal.String
 	return &g, nil
 }
 
@@ -369,10 +408,19 @@ func saveGrant(tx *sql.Tx, g *grant, insert bool) error {
 			g.id.Member, day, g.id.Resource, encodeTime(g.issuedAt), encodeTime(g.midnight), g.state, g.session)
 		return err
 	}
+	var bootID, bootStart, bootEnd, clockTerminal any
+	if g.bootID != "" {
+		bootID, bootStart, bootEnd = g.bootID, g.bootStarted, g.bootDeadline
+	}
+	if g.clockTerminal != "" {
+		clockTerminal = g.clockTerminal
+	}
 	result, err := tx.Exec(`
-		UPDATE grants SET grant_state = ?, session_state = ?, redeemed_at = ?, deadline = ?, terminal_at = ?
+		UPDATE grants SET grant_state = ?, session_state = ?, redeemed_at = ?, deadline = ?, terminal_at = ?,
+			boot_id = ?, boot_started = ?, boot_deadline = ?, clock_terminal = ?
 		WHERE member = ? AND reward_day = ?`, g.state, g.session,
-		encodeTime(g.redeemedAt), encodeTime(g.deadline), encodeTime(g.terminalAt), g.id.Member, day)
+		encodeTime(g.redeemedAt), encodeTime(g.deadline), encodeTime(g.terminalAt),
+		bootID, bootStart, bootEnd, clockTerminal, g.id.Member, day)
 	if err != nil {
 		return err
 	}
