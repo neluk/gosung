@@ -436,6 +436,15 @@ launch. A later restart of that Docker container finds no launch token.
 Concurrent redemption retries and refreshes retain the durable original
 deadline.
 
+For the joined Tögal media trial, use the matching staged combined launcher
+and harness with the pinned WebSocket image. That variant uses the reviewed
+Voice bridge and firewall guard, a read-only synthetic materials mount and
+a disposable download mount. Tögal authenticates to the supervisor and
+checks for an active session before forwarding Selkies status, mode-switch
+and stream requests. The same adapter admission and independent lease gate
+apply to all three. The pinned trial disables dual mode. See the joined
+trial procedure in the [Tögal broker documentation](../../togal/docs/chrome-broker.md).
+
 ### Cutoff and fault containment
 
 The supervisor closes all frontend sockets, including upgraded WebSockets,
