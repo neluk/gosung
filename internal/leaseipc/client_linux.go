@@ -26,6 +26,7 @@ type request struct {
 	Nonce      string `json:"nonce"`
 	Generation string `json:"generation,omitempty"`
 	Session    string `json:"session,omitempty"`
+	RunID      string `json:"run_id,omitempty"`
 }
 
 func (c Client) RequestLease(ctx context.Context, r lease.Request) (lease.Grant, error) {
@@ -36,8 +37,11 @@ func (c Client) RequestLease(ctx context.Context, r lease.Request) (lease.Grant,
 	if r.Generation != "" {
 		op = "renew_lease"
 	}
+	if r.RunID != "" {
+		op = "bound_lease"
+	}
 	reply, err := unixwire.Exchange(ctx, c.Directory, AccessSocket, 0660, c.ServerUID, request{
-		Version: unixwire.Version, Operation: op, Scope: r.Scope, Nonce: r.Nonce, Generation: r.Generation, Session: r.Session,
+		Version: unixwire.Version, Operation: op, Scope: r.Scope, Nonce: r.Nonce, Generation: r.Generation, Session: r.Session, RunID: r.RunID,
 	})
 	if err != nil {
 		if errors.Is(err, unixwire.ErrInvalid) {
@@ -73,7 +77,7 @@ func ParseGrant(value json.RawMessage) (lease.Grant, error) {
 	if !ok || !unixwire.MatchesFields(fields, []string{
 		"scope", "nonce", "generation", "session", "watchdog_uid", "boot_id", "issued_boot_ns",
 		"expires_boot_ns", "session_end_boot_ns", "session_wall_end", "renewal_ns",
-	}) || !unixwire.MatchesObject(fields["scope"], []string{"member", "resource", "day"}) ||
+	}, "run_id") || !unixwire.MatchesObject(fields["scope"], []string{"member", "resource", "day"}) ||
 		json.Unmarshal(value, &grant) != nil || !grant.Valid() {
 		return lease.Grant{}, lease.ErrInvalid
 	}

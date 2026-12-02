@@ -1,12 +1,62 @@
 package ipc
 
 import (
+	"context"
 	"errors"
+	"time"
 
 	"gosung/internal/lease"
 	"gosung/internal/lifecycle"
 	"gosung/internal/policy"
 )
+
+func (s *Server) dispatch(ctx context.Context, request Request, uid uint32) (Response, bool) {
+	switch request.Operation {
+	case LaunchWorkload:
+		if s.managed == nil {
+			return rejection(unavailable), false
+		}
+		binding, err := s.service.BindWorkload(request.leaseRequest().Scope)
+		if err != nil {
+			return rejection(classify(err)), false
+		}
+		// A lost response can leave a durable launch in flight.
+		s.published.Store(true)
+		status, err := s.managed.Launch(ctx, binding)
+		if err != nil {
+			return rejection(classify(err)), true
+		}
+		return Response{Version: Version, OK: true, Workload: &status}, true
+	case BoundLease:
+		if s.managed == nil {
+			return rejection(forbidden), false
+		}
+		req := request.leaseRequest()
+		if err := s.managed.CheckLease(ctx, uid, req); err != nil {
+			return rejection(classify(err)), false
+		}
+		grant, err := s.service.WatchdogLease(uid, req, s.timing)
+		if err != nil {
+			return rejection(classify(err)), false
+		}
+		return Response{Version: Version, OK: true, Lease: &grant}, true
+	case RevokeSession, Terminate:
+		reply, published := dispatch(s.service, request, uid, s.timing)
+		if s.managed != nil && reply.OK {
+			// The policy revocation has committed. Delivery is best effort;
+			// the watchdog expires or learns the denial independently.
+			revokeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer cancel()
+			_ = s.managed.Revoke(revokeCtx, request.leaseRequest().Scope)
+		}
+		return reply, published
+	case AcquireLease, RenewLease, Admit:
+		if s.managed != nil {
+			return rejection(forbidden), false
+		}
+	}
+	return dispatch(s.service, request, uid, s.timing)
+}
 
 func dispatch(service *lifecycle.Service, request Request, uid uint32, timing lease.Timing) (Response, bool) {
 	reply := Response{Version: Version, OK: true}

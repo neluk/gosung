@@ -141,6 +141,14 @@ func ProtectedDirectory(dir string, owner uint32) (os.FileInfo, error) {
 // Exchange validates the pathname and authenticates the connected server UID
 // before sending a bounded frame. The caller validates its operation payload.
 func Exchange(ctx context.Context, directory, name string, mode os.FileMode, serverUID uint32, request any) ([]byte, error) {
+	return ExchangeWithin(ctx, directory, name, mode, serverUID, request, RequestTimeout)
+}
+
+// ExchangeWithin permits a longer, still bounded exchange for trusted
+// supervisor rundown, which includes a five-second contained cleanup budget.
+func ExchangeWithin(ctx context.Context, directory, name string, mode os.FileMode, serverUID uint32,
+	request any, timeout time.Duration,
+) ([]byte, error) {
 	path := filepath.Join(directory, name)
 	if _, err := ProtectedDirectory(directory, serverUID); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -160,7 +168,7 @@ func Exchange(ctx context.Context, directory, name string, mode os.FileMode, ser
 	if err != nil {
 		return nil, errors.Join(ErrInvalid, err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	dialer := net.Dialer{}
 	channel, err := dialer.DialContext(ctx, "unix", path)

@@ -31,6 +31,7 @@ type Server struct {
 	roles   peerRoles
 	timeout time.Duration
 	timing  lease.Timing
+	managed ManagedWorkload
 
 	mu          sync.Mutex
 	stopping    bool
@@ -51,7 +52,13 @@ func Listen(service *lifecycle.Service, directory string, accessGID uint32) (*Se
 }
 
 func ListenWithTiming(service *lifecycle.Service, directory string, accessGID uint32, timing lease.Timing) (*Server, error) {
-	return listenConfigured(service, directory, accessGID, peerRoles{daemon: uint32(os.Geteuid())}, requestTimeout, timing)
+	return ListenManaged(service, directory, accessGID, timing, nil)
+}
+
+func ListenManaged(service *lifecycle.Service, directory string, accessGID uint32, timing lease.Timing,
+	managed ManagedWorkload,
+) (*Server, error) {
+	return listenWithWorkload(service, directory, accessGID, peerRoles{daemon: uint32(os.Geteuid())}, requestTimeout, timing, managed)
 }
 
 func listen(service *lifecycle.Service, directory string, gid uint32, roles peerRoles, timeout time.Duration) (*Server, error) {
@@ -59,6 +66,10 @@ func listen(service *lifecycle.Service, directory string, gid uint32, roles peer
 }
 
 func listenConfigured(service *lifecycle.Service, directory string, gid uint32, roles peerRoles, timeout time.Duration, timing lease.Timing) (*Server, error) {
+	return listenWithWorkload(service, directory, gid, roles, timeout, timing, nil)
+}
+
+func listenWithWorkload(service *lifecycle.Service, directory string, gid uint32, roles peerRoles, timeout time.Duration, timing lease.Timing, managed ManagedWorkload) (*Server, error) {
 	if service == nil || directory == "" || gid == ^uint32(0) || !timing.Valid() {
 		return nil, errors.New("invalid IPC configuration")
 	}
@@ -80,7 +91,7 @@ func listenConfigured(service *lifecycle.Service, directory string, gid uint32, 
 		return nil, errors.Join(fmt.Errorf("create access socket: %w", err), adminListener.close(), lock.Close())
 	}
 	server := &Server{
-		service: service, dir: lock, admin: adminListener, access: accessListener, roles: roles, timeout: timeout, timing: timing,
+		service: service, dir: lock, admin: adminListener, access: accessListener, roles: roles, timeout: timeout, timing: timing, managed: managed,
 		connections: make(map[*net.UnixConn]struct{}), request: make(chan struct{}, 1),
 		listenErr: make(chan error, 2), done: make(chan struct{}),
 	}
@@ -175,7 +186,7 @@ func (s *Server) serve(conn *net.UnixConn, socket endpoint) {
 	if stopping || ctx.Err() != nil {
 		return
 	}
-	reply, authorization := dispatch(s.service, request, uid, s.timing)
+	reply, authorization := s.dispatch(ctx, request, uid)
 	if ctx.Err() != nil {
 		return
 	}
@@ -236,8 +247,11 @@ func (s *Server) shutdown(ctx context.Context) {
 	s.shutdownErr = errors.Join(listenerErr, err, s.service.Close(), s.dir.Close())
 }
 
-func (s *Server) Quiesce(context.Context) error {
+func (s *Server) Quiesce(ctx context.Context) error {
 	if s.published.Load() {
+		if s.managed != nil {
+			return s.managed.Quiesce(ctx)
+		}
 		return errors.New("an external authorization may have been published without evidence that the workload has ended")
 	}
 	return nil

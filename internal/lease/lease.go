@@ -98,6 +98,7 @@ func ValidToken(token string) bool {
 }
 
 type Request struct {
+	RunID      string
 	Scope      Scope
 	Nonce      string
 	Generation string
@@ -106,10 +107,12 @@ type Request struct {
 
 func (r Request) Valid() bool {
 	return r.Scope.Valid() && ValidToken(r.Nonce) &&
+		(r.RunID == "" || ValidToken(r.RunID) && ValidToken(r.Generation) && ValidToken(r.Session)) &&
 		(r.Generation == "" && r.Session == "" || ValidToken(r.Generation) && ValidToken(r.Session))
 }
 
 type Grant struct {
+	RunID       string        `json:"run_id,omitempty"`
 	Scope       Scope         `json:"scope"`
 	Nonce       string        `json:"nonce"`
 	Generation  string        `json:"generation"`
@@ -124,7 +127,7 @@ type Grant struct {
 }
 
 func (g Grant) Valid() bool {
-	return g.Scope.Valid() && ValidToken(g.Nonce) && ValidToken(g.Generation) && ValidToken(g.Session) &&
+	return (g.RunID == "" || ValidToken(g.RunID)) && g.Scope.Valid() && ValidToken(g.Nonce) && ValidToken(g.Generation) && ValidToken(g.Session) &&
 		g.WatchdogUID != 0 && g.WatchdogUID != ^uint32(0) && clock.ValidBootID(g.BootID) &&
 		g.Issued >= 0 && g.Expires > g.Issued && g.Expires-g.Issued <= MaxDuration &&
 		g.Expires <= g.SessionEnd && clock.ValidWall(g.WallEnd) &&
@@ -151,7 +154,7 @@ func (p Permit) Live(scope Scope, uid uint32, sample clock.Observation) bool {
 }
 
 func (p Permit) Follows(prior Permit) bool {
-	return p.Generation == prior.Generation && p.BootID == prior.BootID && p.Session == prior.Session &&
+	return p.RunID == prior.RunID && p.Generation == prior.Generation && p.BootID == prior.BootID && p.Session == prior.Session &&
 		p.SessionEnd == prior.SessionEnd && p.WallEnd.Equal(prior.WallEnd) &&
 		p.Nonce != prior.Nonce && p.Requested > prior.Requested && p.Issued > prior.Issued
 }
@@ -163,7 +166,7 @@ func Accept(r Request, g Grant, uid uint32, before, after clock.Observation) (Pe
 	if !r.Valid() || !g.Valid() || before.Validate() != nil || after.Validate() != nil ||
 		before.BootID != after.BootID || g.BootID != before.BootID || after.BootBefore < before.BootAfter ||
 		g.Issued < before.BootBefore || g.Issued > after.BootAfter ||
-		g.Scope != r.Scope || g.Nonce != r.Nonce || g.WatchdogUID != uid ||
+		g.RunID != r.RunID || g.Scope != r.Scope || g.Nonce != r.Nonce || g.WatchdogUID != uid ||
 		(r.Generation != "" && (r.Generation != g.Generation || r.Session != g.Session)) {
 		return Permit{}, ErrInvalid
 	}

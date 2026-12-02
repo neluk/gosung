@@ -33,6 +33,8 @@ type ChromeRun struct {
 	ID          string
 	Binding     lifecycle.WorkloadBinding
 	ContainerID string
+	Native      bool   `json:",omitempty"`
+	GroupInode  uint64 `json:",omitempty"`
 }
 
 func (r ChromeRun) SupervisorUnit() string { return "gosungchrome" + r.ID + ".service" }
@@ -58,28 +60,33 @@ type runRecord struct {
 	Launch          string
 	RevocationEvent int64            `json:",omitempty"`
 	VerifiedBoot    string           `json:",omitempty"`
+	PublisherOpen   bool             `json:",omitempty"`
 	Fault           EnforcementFault `json:",omitempty"`
 }
 
 func (r runRecord) valid() bool {
 	if r.Version != 1 || !lease.ValidToken(r.Run.ID) || !r.Run.Binding.Valid() ||
-		r.Fault != "" && !r.Fault.valid() {
+		r.Fault != "" && !r.Fault.valid() || r.PublisherOpen && !r.Run.Native {
+		return false
+	}
+	if r.Run.Native {
+		if r.Run.ContainerID != "" ||
+			r.Launch == launchReserved && r.Run.GroupInode != 0 ||
+			r.Launch == launchCreated && r.Run.GroupInode == 0 {
+			return false
+		}
+	} else if r.Run.GroupInode != 0 ||
+		r.Launch == launchCreated && !validContainerID(r.Run.ContainerID) ||
+		r.Launch != launchCreated && r.Run.ContainerID != "" {
 		return false
 	}
 	switch r.Launch {
-	case launchReserved, launchCreating:
-		if r.Run.ContainerID != "" {
-			return false
-		}
-	case launchCreated:
-		if !validContainerID(r.Run.ContainerID) {
-			return false
-		}
+	case launchReserved, launchCreating, launchCreated:
 	default:
 		return false
 	}
 	return r.RevocationEvent == 0 && r.VerifiedBoot == "" || r.RevocationEvent >= r.Run.Binding.SafetyEvent &&
-		(r.VerifiedBoot == "" || r.Fault == "" && clock.ValidBootID(r.VerifiedBoot))
+		(r.VerifiedBoot == "" || !r.PublisherOpen && r.Fault == "" && clock.ValidBootID(r.VerifiedBoot))
 }
 
 func newRun(binding lifecycle.WorkloadBinding) runRecord {
@@ -106,6 +113,10 @@ func OpenRunInventory(path string) (*RunInventory, error) {
 // its first controlled run. It may not be used to replace lost inventory or
 // adopt an installation with untracked effects.
 func ProvisionRunInventory(path string, binding lifecycle.WorkloadBinding) (*RunInventory, ChromeRun, error) {
+	return provisionRunInventory(path, binding, false)
+}
+
+func provisionRunInventory(path string, binding lifecycle.WorkloadBinding, native bool) (*RunInventory, ChromeRun, error) {
 	i := &RunInventory{path: path}
 	if !i.validPath() || !binding.Valid() {
 		return nil, ChromeRun{}, errRunInventory
@@ -127,6 +138,7 @@ func ProvisionRunInventory(path string, binding lifecycle.WorkloadBinding) (*Run
 	}
 	defer dir.Close()
 	record := newRun(binding)
+	record.Run.Native = native
 	if err := publishRun(dir, record); err != nil {
 		return nil, ChromeRun{}, err
 	}
@@ -137,19 +149,24 @@ func ProvisionRunInventory(path string, binding lifecycle.WorkloadBinding) (*Run
 // A new epoch can replace the prior slot only after durable quiescence, and
 // requires a binding from a later RUNNING checkpoint.
 func (i *RunInventory) Reserve(binding lifecycle.WorkloadBinding) (ChromeRun, error) {
+	return i.reserve(binding, false)
+}
+
+func (i *RunInventory) reserve(binding lifecycle.WorkloadBinding, native bool) (ChromeRun, error) {
 	var run ChromeRun
 	err := i.withRecord(func(dir *os.File, prior runRecord) error {
-		if binding.Valid() && prior.Run.Binding == binding && prior.RevocationEvent == 0 && prior.Fault == "" {
+		if binding.Valid() && prior.Run.Native == native && prior.Run.Binding == binding && prior.RevocationEvent == 0 && prior.Fault == "" {
 			run = prior.Run
 			return nil
 		}
 		old := prior.Run.Binding
-		if !binding.Valid() || binding.Installation != old.Installation || binding.Resource != old.Resource ||
+		if !binding.Valid() || prior.Run.Native != native || binding.Installation != old.Installation || binding.Resource != old.Resource ||
 			binding.Epoch == old.Epoch || binding.LeaseGeneration == old.LeaseGeneration ||
 			prior.Fault != "" || prior.VerifiedBoot == "" || binding.SafetyEvent <= prior.RevocationEvent {
 			return fmt.Errorf("%w: stale authority or previous run unsettled", errRunInventory)
 		}
 		next := newRun(binding)
+		next.Run.Native = native
 		if err := publishRun(dir, next); err != nil {
 			return err
 		}
@@ -174,7 +191,7 @@ func (i *RunInventory) CreateWorkload(ctx context.Context, runID string,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if record.Run.ID != runID || record.Launch != launchReserved || record.RevocationEvent != 0 || record.Fault != "" {
+		if record.Run.Native || record.Run.ID != runID || record.Launch != launchReserved || record.RevocationEvent != 0 || record.Fault != "" {
 			return fmt.Errorf("%w: launch is not reserved", errRunInventory)
 		}
 		record.Launch = launchCreating

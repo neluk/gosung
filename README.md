@@ -14,7 +14,8 @@ and licensing audit.
 The repository root executable runs the SQLite and YAML dependency smoke
 checks. The Linux service, administrator utility, and watchdog live in
 `cmd/gosung`, `cmd/gosungctl`, and `cmd/gosung-watchdog`. The disposable Chrome
-supervisor lives in `cmd/gosung-chrome`.
+supervisor lives in `cmd/gosung-chrome`. The separate native Linux AMD64
+supervisor lives in `cmd/gosung-chrome-supervisor`.
 
 ## Offline verification
 
@@ -329,14 +330,17 @@ after explicit redemption on a service with one enrolled resource covering
 its redemption history. The binding identifies the installation, authority
 epoch, boot, `RUNNING` checkpoint, member, policy day, enrollment, immutable
 redemption fingerprint and current lease generation. It carries no lease or
-admission rights. No IPC request can supply a binding or a recovery proof.
+admission rights. Gosung derives the binding and the recovery challenge from
+protected state before sending either on its private supervisor channel.
 
 The local Chrome adapter keeps one protected run slot per inventory. The
 supervisor explicitly provisions a fresh inventory in its own private
 directory with protected ancestors. A file-synced reservation and atomic
 rename followed by directory sync precede the workload creation callback.
-The opaque run ID determines the supervisor unit, workload slice and Docker
-name and label. The creation receipt adds the full immutable container ID.
+The Docker trial uses the opaque run ID to derive its unit, slice, Docker
+name and label, and records the full immutable container ID. The native
+supervisor uses the run ID for a dedicated kernel cgroup and records its
+boot-scoped inode before creating a process.
 Interrupted publication, missing records, conflicting identities and busy
 ownership retain denial. A verified prior run can be replaced only by a
 binding from a later service authority. Keep the directory outside workload
@@ -353,13 +357,58 @@ Missing or inconsistent evidence, an unresolved independent fault or an
 unavailable runtime check retains lockdown. The verifier uses read-only
 runtime queries. The hosting supervisor owns any needed scoped cleanup.
 
-Phase 2A tests these boundaries with disposable subprocesses, simulated
-boots and trusted fixture observations. Native deployment still needs the
-independent supervisor, run-bound watchdog acquisition and verified fencing
-of broker and network paths. The stock daemon supplies no Chrome verifier
-and retains its existing enrolled recovery restriction. The five-second
-maximum lease and two-second renewal interval are unchanged. The separate
-five-second contained graceful shutdown belongs to later lifecycle work.
+The default daemon retains its enrolled recovery restriction. Native
+supervision is an explicitly configured Linux AMD64 path for a fresh test
+enrollment, pending live host acceptance.
+
+## Architectural boundaries
+
+### Mandatory architectural invariant: Headless and deployment independence
+
+Local and remote deployments share the Gosung policy engine, protected
+authorization lifecycle, watchdog and recovery checks. The independent
+system service and headless Chrome workload operate without XFCE, X11,
+Wayland, a graphical login, a local browser viewer, a kiosk or Tögal. A
+trusted deployment adapter can supply local login, logout and lock events.
+The optional kiosk and any remote Tögal client use the same Gosung
+authorization and enforcement boundary. Client disconnection, frontend
+failure and kiosk termination leave that boundary in place. The native
+supervisor and its proof endpoint depend on local kernel identities and
+protected state independently of client location. Remote authentication and
+distributed transport are separate integrations.
+
+### Native Chrome supervisor
+
+With `gosung -chrome-supervisor-dir /path/to/private/runtime`, a non-root
+daemon asks the independent supervisor to reserve one run per service epoch.
+The trusted adapter can redeem with `gosung-chrome adapter -op redeem`
+and the configured non-root `-server-uid`. After explicit redemption, the
+administrator requests
+`gosungctl launch-workload MEMBER RESOURCE YYYY-MM-DD`. An exact duplicate
+returns the same run ID and reports whether a scoped process was confirmed.
+Gosung and the supervisor authenticate each other's Unix peer UID. Neither
+the member nor an adapter can supply the scope binding or quiescence proof.
+Legacy unbound leases and adapter admission are disabled in this mode.
+
+The reserved run pins the first and every later watchdog lease to the
+enrollment, member, redemption fingerprint, service generation, run and
+boot. The five-second maximum lease and two-second renewal still apply.
+Revocation commits in Gosung before the supervisor closes the gate. The
+private gate also closes on pipe loss, invalid updates or elapsed/wall
+expiry, including suspend. The service manager independently observes loss
+of supervisor progress at its watchdog interval.
+
+For the first native scope, headless Chrome has an exclusive disposable
+profile assigned to one member, private mounts and network namespace, a
+kernel socket restriction and no viewer connection. It starts in its reserved
+cgroup with a pinned pidfd. Once access is terminal, the supervisor may allow at most five
+seconds for contained profile shutdown. It then kills only the confirmed
+cgroup and checks recursive emptiness. A restart retires the prior run
+before accepting requests, and unresolved publisher faults, unknown
+termination or missing inventory block proof. The same profile can be
+reused by a later authorized epoch after verified cleanup. Supervisor
+startup and the Gosung recovery call require live Linux acceptance before
+this path is used for member workloads.
 
 ### Shutdown and trusted recovery
 

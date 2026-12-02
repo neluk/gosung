@@ -37,13 +37,18 @@ type recoverySetup struct {
 
 func newRecoverySetup(t *testing.T) recoverySetup {
 	t.Helper()
+	return newRecoverySetupForBoot(t, testBoot)
+}
+
+func newRecoverySetupForBoot(t *testing.T, boot string) recoverySetup {
+	t.Helper()
 	p, err := policy.ParseYAML([]byte("timezone: UTC\nreward_minutes: 30\ndaily_cutoff: \"19:00\"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := &recoveryClock{clock.Observation{
 		Wall:   time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC),
-		BootID: testBoot, BootBefore: time.Hour, BootAfter: time.Hour,
+		BootID: boot, BootBefore: time.Hour, BootAfter: time.Hour,
 	}}
 	path := filepath.Join(protectedFixtureDir(t), "gosung.db")
 	s, err := lifecycle.OpenServiceWithClock(path, p, f, true)

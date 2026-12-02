@@ -56,7 +56,7 @@ func (s *Service) WatchdogLease(uid uint32, request lease.Request, timing lease.
 					return nil, ErrDenied
 				}
 				result = lease.Grant{
-					Scope: request.Scope, Nonce: request.Nonce, Generation: s.generation, Session: session,
+					RunID: request.RunID, Scope: request.Scope, Nonce: request.Nonce, Generation: s.generation, Session: session,
 					WatchdogUID: uid, BootID: sample.BootID, Issued: sample.BootBefore, Expires: expiry,
 					SessionEnd: g.bootDeadline, WallEnd: g.deadline, Renewal: timing.Renewal,
 				}

@@ -36,6 +36,8 @@ const (
 	Terminate       Operation = "terminate"
 	AcquireLease    Operation = "acquire_lease"
 	RenewLease      Operation = "renew_lease"
+	BoundLease      Operation = "bound_lease"
+	LaunchWorkload  Operation = "launch_workload"
 )
 
 type Request struct {
@@ -49,6 +51,7 @@ type Request struct {
 	Nonce       string    `json:"nonce,omitempty"`
 	Generation  string    `json:"generation,omitempty"`
 	Session     string    `json:"session,omitempty"`
+	RunID       string    `json:"run_id,omitempty"`
 }
 
 type Grant struct {
@@ -74,6 +77,7 @@ type Response struct {
 	Grant    *Grant                 `json:"grant,omitempty"`
 	Session  *Session               `json:"session,omitempty"`
 	Lease    *lease.Grant           `json:"lease,omitempty"`
+	Workload *WorkloadStatus        `json:"workload,omitempty"`
 	Admitted *bool                  `json:"admitted,omitempty"`
 }
 
@@ -117,7 +121,7 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 		allowed, expected = admin, []string{"resource", "adapter_uid", "watchdog_uid"}
 	case InspectResource:
 		allowed, expected = admin, []string{"resource"}
-	case RevokeSession:
+	case RevokeSession, LaunchWorkload:
 		allowed, expected = admin, []string{"member", "resource", "day"}
 	case Redeem, Admit, SessionStatus, Terminate:
 		allowed, expected = access, []string{"member", "resource", "day"}
@@ -125,6 +129,8 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 		allowed, expected = access, []string{"member", "resource", "day", "nonce"}
 	case RenewLease:
 		allowed, expected = access, []string{"member", "resource", "day", "nonce", "generation", "session"}
+	case BoundLease:
+		allowed, expected = access, []string{"member", "resource", "day", "nonce", "generation", "session", "run_id"}
 	default:
 		return Request{}, unknownOperation
 	}
@@ -158,7 +164,7 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 			if !valid {
 				return Request{}, invalidRequest
 			}
-		case "nonce", "generation", "session":
+		case "nonce", "generation", "session", "run_id":
 			var token string
 			if json.Unmarshal(fields[key], &token) != nil || !lease.ValidToken(token) {
 				return Request{}, invalidRequest
@@ -181,7 +187,7 @@ func parseRequest(frame []byte, socket endpoint) (Request, string) {
 func (r Request) leaseRequest() lease.Request {
 	return lease.Request{
 		Scope: lease.Scope{Member: r.Member, Resource: r.Resource, Day: r.Day},
-		Nonce: r.Nonce, Generation: r.Generation, Session: r.Session,
+		RunID: r.RunID, Nonce: r.Nonce, Generation: r.Generation, Session: r.Session,
 	}
 }
 

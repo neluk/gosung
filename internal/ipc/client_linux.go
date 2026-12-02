@@ -96,6 +96,12 @@ func parseResponse(frame []byte) (Response, error) {
 			if !unixwire.MatchesObject(field, []string{"grant", "state", "remaining_ns"}, "redeemed_at", "deadline") {
 				return Response{}, errors.New("invalid session response")
 			}
+		case "workload":
+			var status WorkloadStatus
+			if !unixwire.MatchesObject(field, []string{"run_id", "created"}) ||
+				json.Unmarshal(field, &status) != nil || !lease.ValidToken(status.RunID) {
+				return Response{}, errors.New("invalid managed workload status")
+			}
 		case "admitted":
 		case "lease":
 			if _, err := leaseipc.ParseGrant(field); err != nil {
@@ -123,8 +129,10 @@ func (r Response) matchesAdminOperation(operation Operation) bool {
 		return r.Grant != nil
 	case RevokeSession:
 		return r.Session != nil
+	case LaunchWorkload:
+		return r.Workload != nil
 	case Initialize, Recover:
-		return r.Service == nil && r.Resource == nil && r.Grant == nil && r.Session == nil && r.Admitted == nil && r.Lease == nil
+		return r.Service == nil && r.Resource == nil && r.Grant == nil && r.Session == nil && r.Admitted == nil && r.Lease == nil && r.Workload == nil
 	}
 	return false
 }

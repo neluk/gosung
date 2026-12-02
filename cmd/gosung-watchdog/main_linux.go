@@ -23,6 +23,10 @@ func main() {
 	resource := flag.String("resource", "", "enrolled resource identifier")
 	day := flag.String("day", "", "policy-local session day (YYYY-MM-DD)")
 	fd := flag.Int("enforcement-fd", -1, "inherited write end of the resource enforcement pipe")
+	runID := flag.String("run-id", "", "native workload run token")
+	generation := flag.String("generation", "", "bound Gosung lease generation")
+	session := flag.String("session", "", "bound immutable redemption")
+	boot := flag.String("boot", "", "bound host boot")
 	flag.Parse()
 	scope := lease.Scope{Member: *member, Resource: *resource, Day: *day}
 	uid := os.Geteuid()
@@ -41,9 +45,12 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	config := watchdog.Config{Scope: scope, WatchdogUID: uint32(uid)}
+	config := watchdog.Config{Scope: scope, WatchdogUID: uint32(uid), RunID: *runID, Generation: *generation, Session: *session, BootID: *boot}
 	client := leaseipc.Client{Directory: *dir, ServerUID: uint32(*serverUID)}
 	if err := watchdog.Run(ctx, config, client, pipe); err != nil && !errors.Is(err, context.Canceled) {
+		if *runID != "" && (errors.Is(err, lease.ErrDenied) || errors.Is(err, lease.ErrExpired)) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "gosung-watchdog:", err)
 		os.Exit(1)
 	}

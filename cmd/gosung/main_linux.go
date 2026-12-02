@@ -24,6 +24,7 @@ func main() {
 	gid := flag.Uint64("access-gid", uint64(^uint32(0)), "numeric group ID for the access socket")
 	duration := flag.Duration("lease-duration", lease.MaxDuration, "maximum authorization lease lifetime")
 	renewal := flag.Duration("lease-renewal", lease.MaxRenewal, "watchdog renewal interval")
+	supervisor := flag.String("chrome-supervisor-dir", "", "protected local native Chrome supervisor socket directory")
 	provision := flag.Bool("provision", false, "explicitly create a new database and start locked")
 	flag.Parse()
 	timing := lease.Timing{Duration: *duration, Renewal: *renewal}
@@ -31,13 +32,23 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := serve(*db, *policyPath, *directory, uint32(*gid), *provision, timing); err != nil {
+	managed, err := configureWorkload(*supervisor)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gosung:", err)
+		os.Exit(2)
+	}
+	if err := serve(*db, *policyPath, *directory, uint32(*gid), *provision, timing, managed); err != nil {
 		fmt.Fprintln(os.Stderr, "gosung:", err)
 		os.Exit(1)
 	}
 }
 
-func serve(dbPath, policyPath, directory string, gid uint32, provision bool, timing lease.Timing) error {
+type managedWorkload interface {
+	ipc.ManagedWorkload
+	lifecycle.InterruptionVerifier
+}
+
+func serve(dbPath, policyPath, directory string, gid uint32, provision bool, timing lease.Timing, managed managedWorkload) error {
 	data, err := os.ReadFile(policyPath)
 	if err != nil {
 		return err
@@ -49,7 +60,7 @@ func serve(dbPath, policyPath, directory string, gid uint32, provision bool, tim
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	for signals.Err() == nil {
-		reopen, err := serveOnce(signals, dbPath, p, directory, gid, provision, timing)
+		reopen, err := serveOnce(signals, dbPath, p, directory, gid, provision, timing, managed)
 		if err != nil || !reopen {
 			return err
 		}
@@ -59,14 +70,14 @@ func serve(dbPath, policyPath, directory string, gid uint32, provision bool, tim
 }
 
 func serveOnce(signals context.Context, dbPath string, p policy.Policy, directory string, gid uint32,
-	provision bool, timing lease.Timing,
+	provision bool, timing lease.Timing, managed managedWorkload,
 ) (bool, error) {
 	var service *lifecycle.Service
 	var err error
 	if provision {
 		service, err = lifecycle.CreateService(dbPath, p)
 	} else {
-		service, err = lifecycle.OpenServiceWithBootRecovery(signals, dbPath, p, clock.Native{}, clock.Timesyncd{}, nil)
+		service, err = lifecycle.OpenServiceWithBootRecovery(signals, dbPath, p, clock.Native{}, clock.Timesyncd{}, managed)
 	}
 	if service == nil {
 		if signals.Err() != nil && errors.Is(err, signals.Err()) {
@@ -77,7 +88,7 @@ func serveOnce(signals context.Context, dbPath string, p policy.Policy, director
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gosung startup locked:", err)
 	}
-	server, err := ipc.ListenWithTiming(service, directory, gid, timing)
+	server, err := ipc.ListenManaged(service, directory, gid, timing, managed)
 	if err != nil {
 		return false, errors.Join(err, service.Close())
 	}

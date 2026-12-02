@@ -20,7 +20,7 @@ func main() {
 		flag.PrintDefaults()
 		fmt.Fprintln(os.Stderr, "Commands: status, initialize, recover, issue-simulated MEMBER RESOURCE,")
 		fmt.Fprintln(os.Stderr, "          enroll RESOURCE ADAPTER_UID WATCHDOG_UID, resource RESOURCE,")
-		fmt.Fprintln(os.Stderr, "          revoke MEMBER RESOURCE YYYY-MM-DD")
+		fmt.Fprintln(os.Stderr, "          revoke MEMBER RESOURCE YYYY-MM-DD, launch-workload MEMBER RESOURCE YYYY-MM-DD")
 	}
 	flag.Parse()
 	request, err := command(flag.Args())
@@ -71,9 +71,12 @@ func command(args []string) (ipc.Request, error) {
 			r.Operation, r.Resource = ipc.InspectResource, values[0]
 			return r, nil
 		}
-	case "revoke":
+	case "revoke", "launch-workload":
 		if len(values) == 3 {
 			r.Operation, r.Member, r.Resource, r.Day = ipc.RevokeSession, values[0], values[1], values[2]
+			if name == "launch-workload" {
+				r.Operation = ipc.LaunchWorkload
+			}
 			return r, nil
 		}
 	}

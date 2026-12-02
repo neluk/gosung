@@ -80,6 +80,9 @@ func (v *ChromeQuiescenceVerifier) VerifyQuiescence(ctx context.Context, previou
 			previous.SafetyEvent < max(binding.SafetyEvent, record.RevocationEvent) {
 			return fmt.Errorf("%w: prior service does not match the reserved authority", errRunInventory)
 		}
+		if record.PublisherOpen {
+			return errors.New("prior Chrome publisher fault provenance is unresolved")
+		}
 		if record.Fault != "" {
 			return fmt.Errorf("%w: recorded %s fault", errRunInventory, record.Fault)
 		}
@@ -133,6 +136,9 @@ func (v *ChromeQuiescenceVerifier) VerifyQuiescence(ctx context.Context, previou
 }
 
 func inspectChromeRuntime(ctx context.Context, configDir string, run ChromeRun) error {
+	if run.Native {
+		return errors.New("native Chrome requires its independently owned verifier")
+	}
 	if err := verifyHostCgroupView(); err != nil {
 		return err
 	}
@@ -181,8 +187,6 @@ func verifyNoContainers(run ChromeRun, docker func(...string) ([]byte, error)) e
 }
 
 func verifyHostCgroupView() error {
-	const root = "/sys/fs/cgroup"
-	const cgroup2 = 0x63677270
 	host, err := os.Stat("/proc/1/ns/cgroup")
 	if err != nil {
 		return err
@@ -191,11 +195,20 @@ func verifyHostCgroupView() error {
 	if err != nil {
 		return err
 	}
+	if !os.SameFile(host, self) {
+		return errors.New("trusted host cgroup v2 view is unavailable")
+	}
+	return verifyFullCgroupMount()
+}
+
+func verifyFullCgroupMount() error {
+	const root = "/sys/fs/cgroup"
+	const cgroup2 = 0x63677270
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(root, &fs); err != nil {
 		return err
 	}
-	if !os.SameFile(host, self) || fs.Type != cgroup2 {
+	if fs.Type != cgroup2 {
 		return errors.New("trusted host cgroup v2 view is unavailable")
 	}
 	if info, err := os.Stat(filepath.Join(root, "system.slice")); err != nil || !info.IsDir() {

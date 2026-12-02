@@ -88,6 +88,7 @@ type Gate struct {
 	running bool
 	stopped bool
 	done    chan struct{}
+	first   chan struct{}
 }
 
 func NewGate(config Config) (*Gate, error) {
@@ -98,7 +99,15 @@ func newGate(config Config, source clock.Source, at alarmAt) (*Gate, error) {
 	if !config.valid() {
 		return nil, lease.ErrInvalid
 	}
-	return &Gate{config: config, observations: observer{source: source}, at: at, done: make(chan struct{})}, nil
+	return &Gate{config: config, observations: observer{source: source}, at: at, done: make(chan struct{}), first: make(chan struct{})}, nil
+}
+
+func (g *Gate) FirstPermit() <-chan struct{} { return g.first }
+
+func (g *Gate) Revoke() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.revokeLocked()
 }
 
 func (g *Gate) Done() <-chan struct{} { return g.done }
@@ -134,7 +143,7 @@ func (g *Gate) accept(permit lease.Permit) (alarm, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !permit.Live(g.config.Scope, g.config.WatchdogUID, now) {
+	if !g.config.matches(permit) || !permit.Live(g.config.Scope, g.config.WatchdogUID, now) {
 		return nil, lease.ErrInvalid
 	}
 	if g.permit.Generation != "" {
@@ -148,6 +157,9 @@ func (g *Gate) accept(permit lease.Permit) (alarm, error) {
 	timer, err := g.at(permit.Deadline(), permit.WallEnd)
 	if err != nil {
 		return nil, err
+	}
+	if g.permit.Generation == "" {
+		close(g.first)
 	}
 	g.permit, g.timer = permit, timer
 	return timer, nil
@@ -232,7 +244,7 @@ func readPermit(reader *bufio.Reader) (lease.Permit, error) {
 	if !ok || !unixwire.MatchesFields(fields, []string{
 		"scope", "nonce", "generation", "session", "watchdog_uid", "boot_id", "issued_boot_ns",
 		"expires_boot_ns", "session_end_boot_ns", "session_wall_end", "renewal_ns", "requested_boot_ns",
-	}) || !unixwire.MatchesObject(fields["scope"], []string{"member", "resource", "day"}) {
+	}, "run_id") || !unixwire.MatchesObject(fields["scope"], []string{"member", "resource", "day"}) {
 		return lease.Permit{}, lease.ErrInvalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(frame))

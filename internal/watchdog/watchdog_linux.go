@@ -37,16 +37,24 @@ func nativeAlarm(boot time.Duration, wall time.Time) (alarm, error) {
 }
 
 type Config struct {
-	Scope       lease.Scope
-	WatchdogUID uint32
+	Scope                              lease.Scope
+	WatchdogUID                        uint32
+	RunID, Generation, Session, BootID string
 }
 
 func (c Config) valid() bool {
-	return c.WatchdogUID != 0 && c.WatchdogUID != ^uint32(0) && c.Scope.Valid()
+	return c.WatchdogUID != 0 && c.WatchdogUID != ^uint32(0) && c.Scope.Valid() &&
+		(c.RunID == "" && c.Generation == "" && c.Session == "" && c.BootID == "" ||
+			lease.ValidToken(c.RunID) && lease.ValidToken(c.Generation) && lease.ValidToken(c.Session) && clock.ValidBootID(c.BootID))
 }
 
 func Run(ctx context.Context, config Config, requester Requester, enforcement Enforcement) error {
 	return run(ctx, config, requester, enforcement, clock.Native{}, nativeAlarm)
+}
+
+func (c Config) matches(p lease.Permit) bool {
+	return p.RunID == c.RunID && (c.RunID == "" ||
+		p.Generation == c.Generation && p.Session == c.Session && p.BootID == c.BootID)
 }
 
 type attempt struct {
@@ -93,6 +101,9 @@ func run(ctx context.Context, config Config, requester Requester, enforcement En
 			Scope: config.Scope, Nonce: lease.NewToken(),
 			Generation: current.Generation, Session: current.Session,
 		}
+		if config.RunID != "" {
+			request.RunID, request.Generation, request.Session = config.RunID, config.Generation, config.Session
+		}
 		result := make(chan attempt, 1)
 		results = result
 		go func(pinned lease.Request, timeout time.Duration) {
@@ -137,7 +148,7 @@ func run(ctx context.Context, config Config, requester Requester, enforcement En
 				if err != nil {
 					return err
 				}
-				if current.Generation != "" && !permit.Follows(current) {
+				if !config.matches(permit) || current.Generation != "" && !permit.Follows(current) {
 					return lease.ErrInvalid
 				}
 				stop(expiry)

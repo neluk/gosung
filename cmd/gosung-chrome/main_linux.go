@@ -39,7 +39,7 @@ func usage() {
 func run(mode string, args []string) error {
 	config := selkies.Config{}
 	flags := flag.NewFlagSet("gosung-chrome "+mode, flag.ContinueOnError)
-	var adapterUID, watchdogUID, gid uint
+	var adapterUID, watchdogUID, gid, serverUID uint
 	var op string
 	if mode == "serve" || mode == "adapter" {
 		flags.StringVar(&config.Scope.Member, "member", "", "fixed enrolled test Member")
@@ -64,6 +64,7 @@ func run(mode string, args []string) error {
 		flags.StringVar(&config.PasswordFile, "credential", "", "private hex credential file")
 		flags.StringVar(&config.ListenAddr, "listen", "127.0.0.1:0", "disposable loopback HTTPS listen address")
 	case "adapter":
+		flags.UintVar(&serverUID, "server-uid", 0, "expected Unix UID of the Gosung daemon")
 		flags.StringVar(&op, "op", "", "scoped IPC operation: redeem or admit")
 	case "kill":
 	default:
@@ -94,10 +95,10 @@ func run(mode string, args []string) error {
 		defer cancel()
 		return selkies.Run(ctx, config)
 	case "adapter":
-		if os.Geteuid() == 0 {
-			return errors.New("adapter requires an enrolled non-root identity")
+		if os.Geteuid() == 0 || serverUID >= uint(^uint32(0)) {
+			return errors.New("adapter requires an enrolled non-root identity and a valid Gosung UID")
 		}
-		response, err := ipc.AdapterRequest(context.Background(), config.SocketDir, 0, ipc.Operation(op), config.Scope)
+		response, err := ipc.AdapterRequest(context.Background(), config.SocketDir, uint32(serverUID), ipc.Operation(op), config.Scope)
 		if err != nil {
 			return err
 		}
