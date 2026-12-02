@@ -177,6 +177,7 @@ func (s *sqliteStore) withClockPrepared(recoverClock bool, prepare func(*sql.Tx)
 		}
 	}()
 	faultCommitted := false
+	var evidenceErr error
 	err := s.transact(func(tx *sql.Tx) (error, error) {
 		if prepare != nil {
 			if err := prepare(tx); err != nil {
@@ -195,6 +196,9 @@ func (s *sqliteStore) withClockPrepared(recoverClock bool, prepare func(*sql.Tx)
 			s.guard.pending = &clockFault{reason: faultState}
 		}
 		lockDown := func() (error, error) {
+			if s.onClockFault != nil {
+				evidenceErr = s.onClockFault(s.guard.pending.reason)
+			}
 			active := false
 			if state.kind == "fault" {
 				var err error
@@ -277,6 +281,9 @@ func (s *sqliteStore) withClockPrepared(recoverClock bool, prepare func(*sql.Tx)
 	})
 	if faultCommitted && err == ErrClockFault {
 		s.guard.pending = nil
+	}
+	if evidenceErr != nil {
+		return errors.Join(err, evidenceErr)
 	}
 	return err
 }

@@ -193,7 +193,8 @@ func TestResourceSchemaV3MigrationRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storage := &sqliteStore{db: db, path: path, file: file, identity: identity}
+	storage := &sqliteStore{db: db, path: path, file: file, identity: identity,
+		serviceOwned: true, evidenceID: s.evidence.installation}
 	if err := storage.initialize(false); err == nil || !strings.Contains(err.Error(), "not authorized") || !reachedIndex {
 		t.Fatalf("injected migration rejection = %v, reached index %v", err, reachedIndex)
 	}

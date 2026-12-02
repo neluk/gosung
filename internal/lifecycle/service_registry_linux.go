@@ -21,26 +21,24 @@ func (s *Service) Diagnostics() Diagnostics {
 	if s.closed {
 		return result
 	}
-	marker, err := s.safetyMarker()
-	if err == nil {
+	err := s.protect("inspect", func() error {
+		marker, err := s.safetyMarker()
+		if err != nil {
+			return err
+		}
 		result.Marker = string(marker.state)
-		var status ClockStatus
-		status, err = s.store.ClockStatus()
-		if err == nil {
-			result.Clock = &status
-			result.StorageHealthy = true
-			if s.State() != ServiceLocked && (status.Locked || !status.Initialized) {
-				err = ErrClockFault
-			}
+		status, err := s.store.ClockStatus()
+		if err != nil {
+			return err
 		}
-	}
-	if err != nil {
-		_ = s.handleFailure(err)
-		result.State = s.State().String()
-		if marker, readErr := s.safetyMarker(); readErr == nil {
-			result.Marker = string(marker.state)
+		result.Clock = &status
+		if s.State() != ServiceLocked && (status.Locked || !status.Initialized) {
+			return ErrClockFault
 		}
-	}
+		return nil
+	})
+	result.State = s.State().String()
+	result.StorageHealthy = err == nil
 	return result
 }
 
@@ -88,10 +86,7 @@ func (s *Service) InspectResource(id string) (Resource, error) {
 }
 
 func (s *Service) registryTransaction(work func(*sql.Tx) (error, error)) error {
-	if err := s.verifyOwnership(); err != nil {
-		return s.handleFailure(err)
-	}
-	return s.handleFailure(s.store.sqlite.transact(work))
+	return s.protect("registry", func() error { return s.store.sqlite.transact(work) })
 }
 
 func (s *Service) IssueSimulated(member, resource string, actor uint32) (GrantID, error) {

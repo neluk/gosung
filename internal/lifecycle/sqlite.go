@@ -24,6 +24,7 @@ var (
 )
 
 const sqliteBusyMillis = 5000
+const evidenceApplicationID = 0x47534e47
 
 type sqliteStore struct {
 	db           *sql.DB
@@ -34,6 +35,9 @@ type sqliteStore struct {
 	clock        clock.Source
 	guard        *clockGuard
 	serviceOwned bool
+	evidenceID   string
+	enrolling    bool
+	onClockFault func(faultReason) error
 	running      safetyMarker // Set by the Service while its operation mutex is held.
 }
 
@@ -77,7 +81,7 @@ func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*Du
 	if !file.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: SQLite path is not a regular file", ErrStorage)
 	}
-	store, err := openSQLiteFile(absolute, file, identity, p, source, created, false)
+	store, err := openSQLiteFile(absolute, file, identity, p, source, created, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +94,7 @@ func OpenSQLiteWithClock(path string, p policy.Policy, source clock.Source) (*Du
 }
 
 func openSQLiteFile(absolute string, file os.FileInfo, identity string, p policy.Policy, source clock.Source,
-	created, serviceOwned bool,
+	created bool, evidenceID string, enrollEvidence bool,
 ) (*DurableStore, error) {
 	db, err := sql.Open("sqlite3", sqliteURI(absolute))
 	if err != nil {
@@ -98,11 +102,13 @@ func openSQLiteFile(absolute string, file os.FileInfo, identity string, p policy
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity, clock: source, serviceOwned: serviceOwned}
+	storage := &sqliteStore{db: db, path: absolute, file: file, identity: identity, clock: source,
+		serviceOwned: evidenceID != "", evidenceID: evidenceID, enrolling: enrollEvidence}
 	if err := storage.initialize(created); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%w: initialize SQLite: %w", ErrStorage, err)
 	}
+	storage.enrolling = false
 	storage.guard = acquireClockGuard(file)
 	return &DurableStore{policy: p, sqlite: storage}, nil
 }
@@ -155,7 +161,7 @@ func (s *sqliteStore) initialize(created bool) error {
 		if err := verifyLifecycleSchema(tx, priorSchema); err != nil {
 			return err
 		}
-		if err := s.verifyPolicy(tx); err != nil {
+		if err := s.checkPolicy(tx, s.enrolling); err != nil {
 			return err
 		}
 		if err := verifySQLiteIntegrity(tx); err != nil {
@@ -187,11 +193,22 @@ func (s *sqliteStore) initialize(created bool) error {
 	if err := verifyLifecycleSchema(tx, lifecycleSchema); err != nil {
 		return err
 	}
-	if err := s.verifyPolicy(tx); err != nil {
+	if err := s.checkPolicy(tx, s.enrolling); err != nil {
 		return err
 	}
 	if err := verifySQLiteIntegrity(tx); err != nil {
 		return err
+	}
+	if s.enrolling {
+		// Bind the journal installation in the existing policy row. Older
+		// binaries refuse the tagged identity instead of bypassing evidence.
+		if _, err := tx.Exec("UPDATE lifecycle_policy SET identity = ? WHERE id = 1 AND identity = ?",
+			s.boundPolicy(), s.identity); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA application_id = %d", evidenceApplicationID)); err != nil {
+			return err
+		}
 	}
 	if err := tx.QueryRow("PRAGMA schema_version").Scan(&s.schemaCookie); err != nil {
 		return err
@@ -287,14 +304,36 @@ func verifySQLiteIntegrity(tx *sql.Tx) error {
 }
 
 func (s *sqliteStore) verifyPolicy(tx *sql.Tx) error {
+	return s.checkPolicy(tx, false)
+}
+
+func (s *sqliteStore) boundPolicy() string {
+	return s.identity + "|evidence:" + s.evidenceID
+}
+
+func (s *sqliteStore) checkPolicy(tx *sql.Tx, enrollEvidence bool) error {
 	var identity string
 	if err := tx.QueryRow("SELECT identity FROM lifecycle_policy WHERE id = 1").Scan(&identity); err != nil {
 		return err
 	}
-	if identity != s.identity {
+	if !s.serviceOwned {
+		if identity != s.identity {
+			return ErrIncompatiblePolicy
+		}
+		return nil
+	}
+	var applicationID int
+	if err := tx.QueryRow("PRAGMA application_id").Scan(&applicationID); err != nil {
+		return err
+	}
+	switch {
+	case identity == s.boundPolicy() && applicationID == evidenceApplicationID:
+		return nil
+	case enrollEvidence && identity == s.identity && applicationID == 0:
+		return nil
+	default:
 		return ErrIncompatiblePolicy
 	}
-	return nil
 }
 
 func (s *sqliteStore) verifyDatabase(tx *sql.Tx) error {

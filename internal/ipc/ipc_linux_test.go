@@ -300,6 +300,9 @@ func TestAdapterIPCResourceScopeAndUnsafePublication(t *testing.T) {
 	if status := locked.Diagnostics(); status.Marker != "FAULTED" {
 		t.Fatalf("unsafe publication did not persist FAULTED: %+v", status)
 	}
+	if result := requestRaw(t, f.dir, accessSocket, "{\"version\":1,\"op\":\"recover\"}\n"); result.OK || result.Error != forbidden {
+		t.Fatalf("access peer could reach trusted recovery: %+v", result)
+	}
 	callAdmin(t, f.dir, Request{Operation: Recover}, "")
 	if _, err := locked.IssueSimulated("carol", "desktop-b", 0); !errors.Is(err, lifecycle.ErrDenied) {
 		t.Fatalf("recovery reset consumed daily eligibility: %v", err)

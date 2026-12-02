@@ -257,7 +257,10 @@ func TestServiceSubprocessHelper(t *testing.T) {
 		recovering = true
 		_ = s.Recover()
 	default:
-		t.Fatalf("unknown subprocess mode %q", mode)
+		if !strings.HasPrefix(mode, "evidence-") {
+			t.Fatalf("unknown subprocess mode %q", mode)
+		}
+		runEvidenceCrashChild(t, path, mode, waitForKill)
 	}
 	t.Fatal("subprocess continued past the requested crash point")
 }

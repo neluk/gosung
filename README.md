@@ -164,19 +164,72 @@ These locks are independent of SQLite's POSIX transaction locks. Gosung holds
 both file descriptors until the store closes. The kernel releases the locks
 after process exit. The SQLite marker remains in place.
 
+### Durable security-operation evidence
+
+The Linux service keeps a bounded record at `<db>.evidence` and its sequence
+and digest at `<db>.evidence-head`. It uses `<db>.evidence-next` while
+publishing. These names are reserved in the protected database directory.
+Only the service UID can read or write these private files. The service
+holds the directory and database locks while using them. Records bind a
+random installation ID, policy, service epoch, operation sequence and
+predecessor digest. An available verified service checkpoint also identifies
+its SQLite safety event and boot.
+
+Gosung syncs and renames the record before syncing and renaming the head.
+It syncs the directory after each rename. Both must agree, including when
+opening an existing database. An abandoned staging file, a missing member
+of the pair or a mismatched head denies startup without falling back to
+an older record. A SQLite enrollment mark and the installation ID in its
+policy row detect a removed pair or a pair copied from a different
+installation. The policy row also prevents an older binary from opening
+the enrolled database. The table definitions and schema version stay at
+version 4. Existing databases enroll under the same ownership and integrity
+checks. A legacy `CLEAN` marker with no verified evidence checkpoint needs
+trusted recovery before it can serve.
+
+The service durably records an intent before database validation, clock
+sampling, authorization or other fault-capable operations. Failure to
+record intent prevents that operation from running. The service records
+clock faults in the evidence before attempting their SQLite transaction.
+Other observed security failures lock the service and attempt both evidence
+and SQLite writes. If fault recording fails, a previously durable intent
+still describes an unresolved interval. Successful results require a
+committed primary operation, verified ownership and a synced evidence
+outcome. Ordinary diagnostic or startup operations carry any unresolved
+predecessor forward. Trusted recovery can clear it after the existing
+recovery transaction succeeds and its evidence outcome is durable.
+
+This is a record of the current disposition, an outstanding predecessor
+and the most recent linked clearance. SQLite remains the durable audit
+history and source of grant consumption. Evidence checks do not relax
+mandatory administrator recovery after an unsafe restart. Invalid or
+missing evidence requires trusted offline investigation. Recreating files
+from a stale copy can erase evidence of a fault.
+
+The protocol assumes the filesystem and device honor successful sync and
+preserve atomic renames across a crash. The evidence and SQLite writes use
+separate commit boundaries on the same local storage. Physical device loss,
+coherent rollback of all applicable local evidence and compromised trusted
+writers fall outside this assurance. The bounded record is not a backup
+or a hardware freshness anchor. The watchdog and resource adapter retain
+their existing independent enforcement. Their own fault-observation
+protocol is outside this service milestone.
+
 ### Startup and unsafe termination
 
 Startup validates the database and schema under exclusive ownership and checks
 the singleton marker against its latest service audit event. For a `CLEAN`
-restart, a short transaction reserves startup by committing a `RUNNING`
+restart with a matching settled evidence checkpoint and no unresolved
+predecessor, a short transaction reserves startup by committing a `RUNNING`
 marker with a `startup_pending` event before observing the clock. This
 consumes the previous clean shutdown before a clock fault could be detected
 and then lost. If the reservation cannot commit, startup stops before
 sampling the clock or making an authorization decision. After reservation,
 Gosung verifies the clock and previous boot identity, reconciles elapsed and
-wall-clock expiry, and commits a verified `RUNNING` marker. Only then does
-the in-process service become `READY`. A clean restart on the same boot
-can resume still-valid durable sessions with their original deadlines.
+wall-clock expiry, commits a verified `RUNNING` marker and settles its
+evidence. Only then does the in-process service become `READY`. A clean
+restart on the same boot can resume still-valid durable sessions with their
+original deadlines.
 
 A replacement that sees `RUNNING` atomically records `FAULTED` and
 permanently forfeits outstanding active rewards. This preserves consumed daily
@@ -187,10 +240,11 @@ An unsafe marker cannot be cleared by a clock correction or ordinary restart.
 ### Shutdown and trusted recovery
 
 Shutdown serializes with in-flight authorization decisions before entering
-`DRAINING`. It then requires an `AuthorizationQuiescer` to establish that
-all outstanding authorizations are unusable. After successful quiescence the
-service reconciles durable session expiry, validates the clock and interlock,
-and commits `CLEAN` as its final durable safety transition. Recording `CLEAN`
+`DRAINING` and records that quiescence is pending. It then requires an
+`AuthorizationQuiescer` to establish that all outstanding authorizations
+are unusable. After successful quiescence the service reconciles durable
+session expiry, validates the clock and interlock, commits `CLEAN` and
+settles the corresponding evidence. Recording `CLEAN`
 preserves valid reward entitlements for a later same-boot start. Failure to
 establish quiescence, a detected fault, or an uncertain storage operation
 prevents clean shutdown. `Close` releases ownership without certifying
@@ -212,11 +266,11 @@ rewards. It retains daily consumption, terminal sessions, and valid unredeemed
 grants. A healthy clock baseline is checked and retained. The existing
 trusted clock recovery rules apply to a missing or faulted baseline,
 including the need for a new explicit call if recovery itself discovers a
-clock fault. The recovery audit, any new clock baseline, and the verified
-`RUNNING` marker commit before the service becomes `READY`. A failed or
-interrupted recovery leaves an unsafe marker and requires another trusted
-recovery attempt. An administrator cannot recover a missing or invalid marker
-through this API.
+clock fault. The recovery audit, any new clock baseline, the verified
+`RUNNING` marker and the evidence outcome commit before the service becomes
+`READY`. A failed or interrupted recovery leaves an unsafe marker and
+requires another trusted recovery attempt. An administrator cannot recover
+a missing or invalid marker through this API.
 
 ## Protected Linux IPC
 
@@ -649,10 +703,10 @@ reservation, verified start, trusted initialization or recovery, fault
 transitions, and clean shutdown. The marker and its service event commit
 together. Successful clock-validated service transitions include the wall
 observation and boot identifier. Forfeitures based on an unsafe service
-marker record their cause without estimating a clock timestamp. When a
-clock-fault transaction cannot commit, the recovered database can identify
-the unsafe termination but cannot reconstruct the lost clock fault reason
-from the marker. Repeated reads of a committed fault leave audit history intact.
+marker record their cause without estimating a clock timestamp. If the
+SQLite clock-fault transaction fails, the independent evidence records the
+fault reason or retains the previously synced pending intent. Repeated
+reads of a committed fault leave the SQLite audit history intact.
 
 ### Verification limits and next milestone
 

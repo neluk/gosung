@@ -57,6 +57,7 @@ type Service struct {
 	generation   string
 	store        *DurableStore
 	owner        *serviceOwnership
+	evidence     *securityEvidence
 	shuttingDown bool
 	closed       bool
 	closeErr     error
@@ -112,17 +113,49 @@ func prepareService(path string, p policy.Policy, source clock.Source, create bo
 	if err != nil {
 		return nil, err
 	}
+	if create {
+		for _, suffix := range []string{evidenceSuffix, evidenceHeadSuffix, evidenceStageSuffix} {
+			if _, err := os.Lstat(absolute + suffix); !errors.Is(err, os.ErrNotExist) {
+				_ = owner.close()
+				return nil, errors.Join(ErrStorage, errSecurityEvidence, err)
+			}
+		}
+	}
 	file, err := owner.lockDatabase(absolute, create)
 	if err != nil {
 		_ = owner.close()
 		return nil, err
 	}
-	store, err := openSQLiteFile(absolute, file, identity, p, source, create, true)
+	evidence, err := openSecurityEvidence(owner, absolute, identity)
 	if err != nil {
+		_ = owner.close()
+		return nil, errors.Join(ErrStorage, err)
+	}
+	if err := evidence.begin("open"); err != nil {
+		_ = owner.close()
+		return nil, errors.Join(ErrStorage, err)
+	}
+	store, err := openSQLiteFile(absolute, file, identity, p, source, create, evidence.installation, !evidence.current.Enrolled)
+	if err != nil {
+		err = errors.Join(err, evidence.fault(string(safetyStorageFailure)))
 		_ = owner.close()
 		return nil, err
 	}
-	return &Service{store: store, owner: owner}, nil
+	s := &Service{store: store, owner: owner, evidence: evidence}
+	if err := s.verifyOwnership(); err != nil {
+		err = errors.Join(ErrStorage, err, evidence.fault(string(safetyStorageFailure)))
+		_ = s.close()
+		return nil, err
+	}
+	if err := evidence.settle(false); err != nil {
+		_ = s.close()
+		return nil, errors.Join(ErrStorage, err)
+	}
+	store.sqlite.onClockFault = func(reason faultReason) error {
+		s.state.Store(uint32(ServiceLocked))
+		return evidence.fault("clock:" + string(reason))
+	}
+	return s, nil
 }
 
 func (s *Service) State() ServiceState {
@@ -157,16 +190,35 @@ func (s *Service) safetyMarker() (safetyMarker, error) {
 }
 
 func (s *Service) start() error {
+	err := s.protect("startup", s.startLocked)
+	if err == nil {
+		return s.ready()
+	}
+	return err
+}
+
+func (s *Service) startLocked() error {
 	marker, err := s.safetyMarker()
 	if err != nil {
-		return s.lockAfterFailure(err, safetyStorageFailure)
+		return err
 	}
 	if marker.state == safetyClean {
+		if s.evidence.current.BlockedBy.Sequence != 0 || s.evidence.checkpoint == (evidenceCheckpoint{}) {
+			// An interrupted operation or a legacy CLEAN database still
+			// needs explicit clearance. Do not sample the clock here.
+			if err := s.recordFault(safetyStorageFailure); err != nil {
+				return err
+			}
+			return ErrServiceLocked
+		}
+		if s.evidence.checkpoint != checkpointOf(marker) {
+			return fmt.Errorf("%w: clean marker does not match the security evidence: %w", ErrStorage, errSafetyState)
+		}
 		// Consume CLEAN before a clock fault can be detected. A failed
 		// clock-fault commit during startup must not leave reusable CLEAN.
 		pending, err := s.reserveStartup(marker)
 		if err != nil {
-			return s.handleFailure(err)
+			return err
 		}
 		return s.activate(pending, safetyStarted, marker.boot, nil)
 	}
@@ -180,7 +232,7 @@ func (s *Service) start() error {
 			return nil, err
 		})
 		if err != nil {
-			return s.handleFailure(err)
+			return err
 		}
 		if active {
 			faultEvent = safetyUnverified
@@ -194,10 +246,10 @@ func (s *Service) start() error {
 	// Even a locked service checks an existing baseline for a changed boot
 	// or other clock fault. This path never creates a clock baseline.
 	if err := s.store.CheckClock(); err != nil && !errors.Is(err, ErrClockUninitialized) {
-		return s.handleFailure(err)
+		return err
 	}
 	if faultEvent == safetyUnverified {
-		return errors.Join(ErrServiceLocked, errSafetyState)
+		return errors.Join(ErrStorage, errSafetyState)
 	}
 	return ErrServiceLocked
 }
@@ -240,9 +292,17 @@ func (s *Service) recover(actor *uint32, requested safetyEvent) error {
 	if s.closed || s.shuttingDown || s.State() != ServiceLocked {
 		return ErrServiceLocked
 	}
+	err := s.protect("recover", func() error { return s.recoverLocked(actor, requested) })
+	if err == nil {
+		return s.ready()
+	}
+	return err
+}
+
+func (s *Service) recoverLocked(actor *uint32, requested safetyEvent) error {
 	marker, err := s.safetyMarker()
 	if err != nil {
-		return s.lockAfterFailure(err, safetyStorageFailure)
+		return err
 	}
 	event := safetyRecovered
 	if marker.state == safetyUninitialized {
@@ -258,7 +318,7 @@ func (s *Service) recover(actor *uint32, requested safetyEvent) error {
 		}
 		marker, err = s.safetyMarker()
 		if err != nil {
-			return s.lockAfterFailure(err, safetyStorageFailure)
+			return err
 		}
 	}
 	return s.activate(marker, event, "", actor)
@@ -266,13 +326,20 @@ func (s *Service) recover(actor *uint32, requested safetyEvent) error {
 
 func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string, actor *uint32) error {
 	running, err := s.clockTransition(marker, event, boot, actor)
-	if err == nil {
-		err = s.verifyOwnership()
-	}
 	if err != nil {
-		return s.handleFailure(err)
+		return err
 	}
 	s.store.sqlite.running = running
+	s.evidence.checkpoint = checkpointOf(running)
+	return nil
+}
+
+func (s *Service) ready() error {
+	record := s.evidence.current
+	if record.State != evidenceSettled || record.BlockedBy.Sequence != 0 || record.Quiescing ||
+		record.Checkpoint != checkpointOf(s.store.sqlite.running) {
+		return errors.Join(ErrServiceLocked, ErrStorage, errSecurityEvidence)
+	}
 	s.generation = lease.NewToken()
 	s.state.Store(uint32(ServiceReady))
 	return nil
@@ -349,17 +416,52 @@ func (s *Service) recordFault(event safetyEvent) error {
 
 func (s *Service) lockAfterFailure(cause error, event safetyEvent) error {
 	s.state.Store(uint32(ServiceLocked))
-	return errors.Join(ErrServiceLocked, cause, s.recordFault(event))
+	evidenceErr := s.evidence.fault(string(event))
+	return errors.Join(ErrServiceLocked, cause, evidenceErr, s.recordFault(event))
 }
 
-func (s *Service) handleFailure(err error) error {
-	switch {
-	case errors.Is(err, ErrClockFault), errors.Is(err, ErrClockUninitialized):
-		return s.lockAfterFailure(err, safetyClockFault)
-	case errors.Is(err, ErrStorage), errors.Is(err, ErrServiceOwnership):
-		return s.lockAfterFailure(err, safetyStorageFailure)
-	}
+func (s *Service) protect(operation string, work func() error) error {
+	_, err := protectOperation(s, operation, func() (struct{}, error) {
+		return struct{}{}, work()
+	})
 	return err
+}
+
+// protectOperation runs under the operation mutex or before a new handle is
+// exposed. Even a policy denial can commit expiry. Both positive decisions
+// and ordinary denials require a durable outcome after the primary commit.
+func protectOperation[T any](s *Service, operation string, work func() (T, error)) (T, error) {
+	var zero T
+	if err := s.evidence.begin(operation); err != nil {
+		s.state.Store(uint32(ServiceLocked))
+		return zero, errors.Join(ErrServiceLocked, ErrStorage, err)
+	}
+	if err := s.verifyOwnership(); err != nil {
+		return zero, s.lockAfterFailure(err, safetyStorageFailure)
+	}
+	result, err := work()
+	switch {
+	case errors.Is(err, ErrClockFault), errors.Is(err, ErrClockUninitialized), errors.Is(err, ErrClockObservation):
+		return zero, s.lockAfterFailure(err, safetyClockFault)
+	case errors.Is(err, ErrStorage), errors.Is(err, ErrServiceOwnership):
+		return zero, s.lockAfterFailure(err, safetyStorageFailure)
+	case errors.Is(err, ErrQuiescence):
+		return zero, s.lockAfterFailure(err, safetyQuiescenceFailed)
+	case err == nil, err == ErrServiceLocked, errors.Is(err, ErrDenied), errors.Is(err, ErrInvalidInput),
+		errors.Is(err, ErrAdapterDenied), errors.Is(err, ErrResourceConflict), errors.Is(err, policy.ErrCutoffReached):
+		// These outcomes carry no additional fault.
+	default:
+		return zero, s.lockAfterFailure(err, safetyStorageFailure)
+	}
+	if err := s.verifyOwnership(); err != nil {
+		return zero, s.lockAfterFailure(err, safetyStorageFailure)
+	}
+	if err := s.evidence.settle(operation == "recover" && err == nil); err != nil {
+		// The operation may already have committed. Never release its
+		// result or retry it as a fresh operation.
+		return zero, s.lockAfterFailure(errors.Join(ErrStorage, err), safetyStorageFailure)
+	}
+	return result, err
 }
 
 func authorize[T any](s *Service, work func(*DurableStore) (T, error)) (T, error) {
@@ -372,17 +474,7 @@ func authorize[T any](s *Service, work func(*DurableStore) (T, error)) (T, error
 	if s.State() != ServiceReady {
 		return zero, ErrServiceLocked
 	}
-	if err := s.verifyOwnership(); err != nil {
-		return zero, s.handleFailure(err)
-	}
-	result, err := work(s.store)
-	if err == nil {
-		err = s.verifyOwnership()
-	}
-	if err != nil {
-		return zero, s.handleFailure(err)
-	}
-	return result, nil
+	return protectOperation(s, "authorize", func() (T, error) { return work(s.store) })
 }
 
 func (s *Service) IssueEligible(member, resource string) (GrantID, error) {
@@ -418,11 +510,7 @@ func (s *Service) Inspect(id GrantID, member, resource string) (Status, error) {
 	if s.closed {
 		return Status{}, ErrServiceLocked
 	}
-	if err := s.verifyOwnership(); err != nil {
-		return Status{}, s.handleFailure(err)
-	}
-	status, err := s.store.Inspect(id, member, resource)
-	return status, s.handleFailure(err)
+	return protectOperation(s, "inspect", func() (Status, error) { return s.store.Inspect(id, member, resource) })
 }
 
 func (s *Service) ClockStatus() (ClockStatus, error) {
@@ -431,14 +519,13 @@ func (s *Service) ClockStatus() (ClockStatus, error) {
 	if s.closed {
 		return ClockStatus{}, ErrServiceLocked
 	}
-	if err := s.verifyOwnership(); err != nil {
-		return ClockStatus{}, s.handleFailure(err)
-	}
-	status, err := s.store.ClockStatus()
-	if err == nil && s.State() != ServiceLocked && (status.Locked || !status.Initialized) {
-		err = ErrClockFault
-	}
-	return status, s.handleFailure(err)
+	return protectOperation(s, "clock_status", func() (ClockStatus, error) {
+		status, err := s.store.ClockStatus()
+		if err == nil && s.State() != ServiceLocked && (status.Locked || !status.Initialized) {
+			err = ErrClockFault
+		}
+		return status, err
+	})
 }
 
 // Terminate can remove access while draining. When locked it can only confirm
@@ -449,20 +536,16 @@ func (s *Service) Terminate(id GrantID, member, resource string) (Status, error)
 	if s.closed {
 		return Status{}, ErrServiceLocked
 	}
-	if err := s.verifyOwnership(); err != nil {
-		return Status{}, s.handleFailure(err)
-	}
-	var status Status
-	var err error
-	if s.State() == ServiceLocked {
-		status, err = s.store.Inspect(id, member, resource)
-		if err == nil && status.Session != SessionExpired && status.Session != SessionForfeited {
-			return Status{}, ErrServiceLocked
+	return protectOperation(s, "terminate", func() (Status, error) {
+		if s.State() == ServiceLocked {
+			status, err := s.store.Inspect(id, member, resource)
+			if err == nil && status.Session != SessionExpired && status.Session != SessionForfeited {
+				return Status{}, ErrServiceLocked
+			}
+			return status, err
 		}
-	} else {
-		status, err = s.store.access(id, member, resource, false, terminate)
-	}
-	return status, s.handleFailure(err)
+		return s.store.access(id, member, resource, false, terminate)
+	})
 }
 
 // Shutdown drains authorization, verifies quiescence and durable state, and
@@ -472,6 +555,13 @@ func (s *Service) Shutdown(ctx context.Context, quiescer AuthorizationQuiescer) 
 	if s.State() != ServiceReady {
 		s.mu.Unlock()
 		return ErrServiceLocked
+	}
+	if err := s.protect("drain", func() error {
+		s.evidence.quiescing = true
+		return nil
+	}); err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	s.state.Store(uint32(ServiceDraining))
 	s.shuttingDown = true
@@ -494,16 +584,19 @@ func (s *Service) Shutdown(ctx context.Context, quiescer AuthorizationQuiescer) 
 	if s.State() != ServiceDraining {
 		return ErrServiceLocked
 	}
-	if err != nil {
-		return s.lockAfterFailure(errors.Join(ErrQuiescence, err), safetyQuiescenceFailed)
-	}
-	if err := s.verifyOwnership(); err != nil {
-		return s.handleFailure(err)
-	}
-	marker := s.store.sqlite.running
-	_, err = s.clockTransition(marker, safetyShutdown, marker.boot, nil)
-	if err != nil {
-		return s.handleFailure(err)
+	if err := s.protect("shutdown", func() error {
+		if err != nil {
+			return errors.Join(ErrQuiescence, err)
+		}
+		marker := s.store.sqlite.running
+		clean, err := s.clockTransition(marker, safetyShutdown, marker.boot, nil)
+		if err == nil {
+			s.evidence.checkpoint = checkpointOf(clean)
+			s.evidence.quiescing = false
+		}
+		return err
+	}); err != nil {
+		return err
 	}
 	return s.close()
 }
