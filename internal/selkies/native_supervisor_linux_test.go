@@ -610,3 +610,45 @@ func TestNativeSupervisorAuthenticatedControl(t *testing.T) {
 		t.Fatalf("unexpected result for mixed operation: %+v, %v", reply, err)
 	}
 }
+
+// Reopening a fenced installation never takes the original enrollment path.
+func TestInertRepeatedRecoveryCannotAuthorizeConsumedDay(t *testing.T) {
+	f := newRecoverySetup(t)
+	binding, permit := f.bind(t, f.scope)
+	supervisor, kernel, _ := nativeFixture(t, binding)
+	_, run, err := provisionRunInventory(kernel.dir, binding, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := lease.Request{RunID: run.ID, Scope: f.scope, Nonce: permit.Nonce,
+		Generation: permit.Generation, Session: permit.Session}
+	for attempt := range 3 {
+		if err := supervisor.startup(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := lifecycle.OpenServiceWithRecovery(t.Context(), f.path, f.policy, f.clock,
+			supervisorRecoveryFixture{supervisor})
+		if reopened == nil {
+			t.Fatalf("reopen %d: %v", attempt, err)
+		}
+		if attempt == 0 {
+			status, statusErr := reopened.Inspect(f.id, f.id.Member, f.id.Resource)
+			if err != nil || statusErr != nil || status.Session != lifecycle.SessionForfeited ||
+				!status.RedeemedAt.Equal(f.status.RedeemedAt) || !status.Deadline.Equal(f.status.Deadline) {
+				reopened.Close()
+				t.Fatalf("initial interruption recovery changed the original reward: %+v %v %v", status, statusErr, err)
+			}
+		}
+		_, issueErr := reopened.IssueEligible(f.id.Member, "other-resource")
+		_, leaseErr := reopened.WatchdogLease(f.resource.WatchdogUID, request, lease.DefaultTiming())
+		_, bindErr := reopened.BindWorkload(f.scope)
+		closeErr := reopened.Close()
+		if issueErr == nil || leaseErr == nil || bindErr == nil || closeErr != nil {
+			t.Fatalf("reopen %d advanced authorization: issue=%v lease=%v bind=%v close=%v",
+				attempt, issueErr, leaseErr, bindErr, closeErr)
+		}
+	}
+}
