@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 
 	"gosung/internal/clock"
 	"gosung/internal/policy"
@@ -27,18 +27,21 @@ const sqliteBusyMillis = 5000
 const evidenceApplicationID = 0x47534e47
 
 type sqliteStore struct {
-	db           *sql.DB
-	path         string
-	file         os.FileInfo
-	identity     string
-	schemaCookie int
-	clock        clock.Source
-	guard        *clockGuard
-	serviceOwned bool
-	evidenceID   string
-	enrolling    bool
-	onClockFault func(faultReason) error
-	running      safetyMarker // Set by the Service while its operation mutex is held.
+	db              *sql.DB
+	path            string
+	file            os.FileInfo
+	identity        string
+	schemaCookie    int
+	clock           clock.Source
+	guard           *clockGuard
+	serviceOwned    bool
+	evidenceID      string
+	enrolling       bool
+	onClockFault    func(faultReason) error
+	running         safetyMarker // Set by the Service while its operation mutex is held.
+	trackRedemption bool
+	redemption      consumptionFence
+	commit          func(*sql.Tx) error // Optional test injection at the actual commit boundary.
 }
 
 // OpenSQLite opens a lifecycle database at path or initializes a new file if
@@ -129,7 +132,7 @@ func sqliteURI(absolute string) string {
 }
 
 func (s *sqliteStore) initialize(created bool) error {
-	tx, err := s.db.Begin()
+	tx, err := retrySQLite(s.db.Begin)
 	if err != nil {
 		return err
 	}
@@ -157,7 +160,7 @@ func (s *sqliteStore) initialize(created bool) error {
 			return err
 		}
 	case version >= 1 && version < lifecycleSchemaVersion:
-		priorSchema := [][]string{lifecycleSchemaV1, lifecycleSchemaV2, lifecycleSchemaV3}[version-1]
+		priorSchema := [][]string{lifecycleSchemaV1, lifecycleSchemaV2, lifecycleSchemaV3, lifecycleSchemaV4}[version-1]
 		if err := verifyLifecycleSchema(tx, priorSchema); err != nil {
 			return err
 		}
@@ -177,7 +180,12 @@ func (s *sqliteStore) initialize(created bool) error {
 				return err
 			}
 		}
-		if err := migrateSQLiteV3(tx); err != nil {
+		if version <= 3 {
+			if err := migrateSQLiteV3(tx); err != nil {
+				return err
+			}
+		}
+		if err := execSchema(tx, storageRecoverySchema); err != nil {
 			return err
 		}
 	case version != lifecycleSchemaVersion:
@@ -374,11 +382,14 @@ func (s *sqliteStore) transact(work func(*sql.Tx) (decision, failure error)) err
 	if err := s.verifyFile(); err != nil {
 		return fmt.Errorf("%w: check lifecycle database file: %w", ErrStorage, err)
 	}
-	tx, err := s.db.Begin()
+	tx, err := retrySQLite(s.db.Begin)
 	if err != nil {
 		return fmt.Errorf("%w: begin lifecycle transaction: %w", ErrStorage, err)
 	}
 	defer tx.Rollback()
+	if s.trackRedemption {
+		s.redemption = consumptionFence{}
+	}
 	if err := s.verifyDatabase(tx); err != nil {
 		return fmt.Errorf("%w: verify lifecycle database: %w", ErrStorage, err)
 	}
@@ -386,7 +397,23 @@ func (s *sqliteStore) transact(work func(*sql.Tx) (decision, failure error)) err
 	if err != nil {
 		return fmt.Errorf("%w: lifecycle transaction: %w", ErrStorage, err)
 	}
-	if err := tx.Commit(); err != nil {
+	var tail recoveryClock
+	if s.trackRedemption && s.redemption.Member != "" && decision == nil {
+		var err error
+		tail, err = readRecoveryClock(tx)
+		if err != nil {
+			return fmt.Errorf("%w: read redemption clock receipt: %w", ErrStorage, err)
+		}
+	}
+	commit := s.commit
+	if commit == nil {
+		commit = (*sql.Tx).Commit
+	}
+	if err := commit(tx); err != nil {
+		var sqliteErr sqlite3.Error
+		if tail != (recoveryClock{}) && errors.As(err, &sqliteErr) && sqliteErr.Code == sqlite3.ErrIoErr {
+			return &redemptionCommitFailure{s.redemption, tail, err}
+		}
 		return fmt.Errorf("%w: commit lifecycle transaction: %w", ErrStorage, err)
 	}
 	if err := s.verifyFile(); err != nil {

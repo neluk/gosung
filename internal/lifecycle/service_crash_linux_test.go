@@ -264,6 +264,8 @@ func TestServiceSubprocessHelper(t *testing.T) {
 			runInterruptionCrashChild(t, path, mode, waitForKill)
 		case strings.HasPrefix(mode, "boot-"):
 			runBootCrashChild(t, path, mode, waitForKill)
+		case strings.HasPrefix(mode, "storage-"):
+			runStorageCrashChild(t, path, mode, waitForKill)
 		default:
 			t.Fatalf("unknown subprocess mode %q", mode)
 		}

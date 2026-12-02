@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -65,8 +66,12 @@ type evidenceRecord struct {
 	Cleared      evidenceReference
 	// These fields are absent in Phase 1B evidence. Opening SQLite must
 	// preserve the prior receipt until startup classifies that predecessor.
-	Primary        string `json:",omitempty"`
-	AuthorityEpoch string `json:",omitempty"`
+	Primary        string           `json:",omitempty"`
+	AuthorityEpoch string           `json:",omitempty"`
+	Copy           recoveryCopy     `json:",omitzero"`
+	Fence          consumptionFence `json:",omitzero"`
+	FenceClock     recoveryClock    `json:",omitzero"`
+	Restored       bool             `json:",omitempty"`
 }
 
 // securityEvidence is owned by the service directory lock and serialized by
@@ -83,19 +88,29 @@ type securityEvidence struct {
 	checkpoint     evidenceCheckpoint
 	primary        string
 	authorityEpoch string
+	copy           recoveryCopy
+	fence          consumptionFence
+	fenceClock     recoveryClock
+	restored       bool
 	quiescing      bool
 	writeErr       error
 	replaceFile    func(string, []byte) error
+	backup         func(*sql.DB, string) error
+	move           func(string, string) error
 }
 
 func openSecurityEvidence(owner *serviceOwnership, path, policyIdentity string) (*securityEvidence, error) {
 	e := &securityEvidence{owner: owner, base: filepath.Base(path), epoch: lease.NewToken(), policy: policyIdentity}
 	e.replaceFile = e.replace
+	e.backup, e.move = sqliteBackup, e.renameRecoveryFile
 	record, digest, err := e.read()
 	if err != nil {
 		return nil, err
 	}
 	if record.Sequence == 0 {
+		if owner.database == nil {
+			return nil, fmt.Errorf("%w: missing primary and evidence", errSecurityEvidence)
+		}
 		// This is a rejection check only. SQLite verifies the binding inside
 		// its open transaction after the first evidence intent is durable.
 		var applicationID [4]byte
@@ -116,6 +131,7 @@ func openSecurityEvidence(owner *serviceOwnership, path, policyIdentity string) 
 	e.current, e.digest = record, digest
 	e.checkpoint = record.Checkpoint
 	e.primary, e.authorityEpoch = record.Primary, record.AuthorityEpoch
+	e.copy, e.fence, e.fenceClock, e.restored = record.Copy, record.Fence, record.FenceClock, record.Restored
 	return e, nil
 }
 
@@ -173,6 +189,22 @@ func (r evidenceRecord) valid() bool {
 	}
 	if r.AuthorityEpoch != "" && (!lease.ValidToken(r.AuthorityEpoch) ||
 		r.Primary == "" || r.Checkpoint.State != safetyRunning && r.Checkpoint.State != safetyClean) {
+		return false
+	}
+	if r.Copy != (recoveryCopy{}) && (!r.Copy.valid(r.Checkpoint.Boot, r.Sequence) ||
+		r.Copy.Revision.Safety != r.Checkpoint.Event) {
+		return false
+	}
+	if r.Fence == (consumptionFence{}) {
+		if r.FenceClock != (recoveryClock{}) {
+			return false
+		}
+	} else if !r.Fence.valid() || r.Copy.Slot == 0 || r.Copy.Primary != r.Primary {
+		return false
+	} else if _, _, err := r.FenceClock.observation(r.Checkpoint.Boot); err != nil {
+		return false
+	}
+	if r.Restored && r.Copy.Slot == 0 {
 		return false
 	}
 	switch r.State {
@@ -303,7 +335,7 @@ func (e *securityEvidence) publish(next evidenceRecord) error {
 
 func (e *securityEvidence) begin(operation string) error {
 	next := e.current
-	if next.State == evidenceFaulted {
+	if next.State == evidenceFaulted && next.BlockedBy.Sequence == 0 {
 		next.BlockedBy = evidenceReference{next.Sequence, e.digest, next.Reason}
 	} else if next.BlockedBy.Sequence == 0 && (next.State == evidencePending || next.Quiescing && next.Epoch != e.epoch) {
 		next.BlockedBy = evidenceReference{next.Sequence, e.digest, "unresolved"}
@@ -326,6 +358,7 @@ func (e *securityEvidence) settle(clear bool) error {
 	next.State, next.Enrolled = evidenceSettled, true
 	next.Checkpoint, next.Quiescing = e.checkpoint, e.quiescing
 	next.Primary, next.AuthorityEpoch = e.primary, e.authorityEpoch
+	next.Copy, next.Fence, next.FenceClock, next.Restored = e.copy, e.fence, e.fenceClock, e.restored
 	if clear {
 		next.Quiescing = false
 		if next.BlockedBy.Sequence != 0 {

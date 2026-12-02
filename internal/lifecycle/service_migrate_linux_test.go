@@ -127,7 +127,7 @@ func TestServiceSchemaV2Migration(t *testing.T) {
 			assertServiceDenied(t, s, old.active)
 			assertServiceDenied(t, s, old.issued)
 			var version int
-			if err := s.store.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+			if err := s.store.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != lifecycleSchemaVersion {
 				t.Fatalf("schema version = %d, %v", version, err)
 			}
 			assertForfeited(t, s.store, old.active, old.original)

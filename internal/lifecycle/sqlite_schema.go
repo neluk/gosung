@@ -1,6 +1,6 @@
 package lifecycle
 
-const lifecycleSchemaVersion = 4
+const lifecycleSchemaVersion = 5
 
 // Schema 1 definitions are frozen for exact validation before migration.
 const policyTable = `CREATE TABLE lifecycle_policy (
@@ -256,4 +256,21 @@ var lifecycleSchemaV3 = append([]string{
 	policyTable, grantsTableV3, eventsTableV3, clockEventsTable, clockStateTable, serviceEventsTable, serviceSafetyTable,
 }, lifecycleGrantTriggers...)
 
-var lifecycleSchema = append(append([]string{}, lifecycleSchemaV3...), registrySchema...)
+var lifecycleSchemaV4 = append(append([]string{}, lifecycleSchemaV3...), registrySchema...)
+
+const storageRecoveryEventsTable = `CREATE TABLE storage_recovery_events (
+	id INTEGER PRIMARY KEY,
+	copy_generation INTEGER NOT NULL CHECK (copy_generation > 0),
+	safety_event_id INTEGER NOT NULL REFERENCES service_events (id)
+) STRICT`
+
+const consumptionFencesTable = `CREATE TABLE consumption_fences (
+	member TEXT NOT NULL CHECK (length(member) > 0),
+	reward_day TEXT NOT NULL CHECK (length(reward_day) > 0),
+	recovery_event_id INTEGER NOT NULL REFERENCES storage_recovery_events (id),
+	PRIMARY KEY (member, reward_day),
+	FOREIGN KEY (member, reward_day) REFERENCES grants (member, reward_day)
+) STRICT`
+
+var storageRecoverySchema = []string{storageRecoveryEventsTable, consumptionFencesTable}
+var lifecycleSchema = append(append([]string{}, lifecycleSchemaV4...), storageRecoverySchema...)

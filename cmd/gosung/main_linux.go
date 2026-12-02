@@ -48,7 +48,21 @@ func serve(dbPath, policyPath, directory string, gid uint32, provision bool, tim
 	}
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	for signals.Err() == nil {
+		reopen, err := serveOnce(signals, dbPath, p, directory, gid, provision, timing)
+		if err != nil || !reopen {
+			return err
+		}
+		provision = false
+	}
+	return nil
+}
+
+func serveOnce(signals context.Context, dbPath string, p policy.Policy, directory string, gid uint32,
+	provision bool, timing lease.Timing,
+) (bool, error) {
 	var service *lifecycle.Service
+	var err error
 	if provision {
 		service, err = lifecycle.CreateService(dbPath, p)
 	} else {
@@ -56,22 +70,25 @@ func serve(dbPath, policyPath, directory string, gid uint32, provision bool, tim
 	}
 	if service == nil {
 		if signals.Err() != nil && errors.Is(err, signals.Err()) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gosung startup locked:", err)
 	}
 	server, err := ipc.ListenWithTiming(service, directory, gid, timing)
 	if err != nil {
-		return errors.Join(err, service.Close())
+		return false, errors.Join(err, service.Close())
 	}
+	var reopen bool
 	select {
 	case <-signals.Done():
 	case err = <-server.Errors():
+	case <-service.StorageReopen():
+		reopen = true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return errors.Join(err, server.Shutdown(ctx))
+	return reopen, errors.Join(err, server.Shutdown(ctx))
 }

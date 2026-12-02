@@ -203,7 +203,7 @@ func TestSQLiteInitializeAndReopen(t *testing.T) {
 		t.Fatalf("new database has group or other access: %v", info.Mode())
 	}
 	var version int
-	if err := s.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+	if err := s.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != lifecycleSchemaVersion {
 		t.Fatalf("schema version = %d, %v", version, err)
 	}
 	issued := sqliteLocal(8, 0)

@@ -111,7 +111,7 @@ func TestSQLiteClockSchemaMigration(t *testing.T) {
 	f := &fakeClock{sample: syntheticSample(at.Add(2 * time.Minute))}
 	s := clockStore(t, path, "America/New_York", f)
 	var version int
-	if err := s.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+	if err := s.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != lifecycleSchemaVersion {
 		t.Fatalf("migration schema version = %d, %v", version, err)
 	}
 	activeStart.Session = SessionForfeited

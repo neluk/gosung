@@ -61,6 +61,7 @@ type Service struct {
 	shuttingDown bool
 	closed       bool
 	closeErr     error
+	reopen       chan struct{}
 }
 
 // OpenService opens an existing database and attempts automatic startup. A
@@ -120,38 +121,71 @@ func prepareService(path string, p policy.Policy, source clock.Source, create bo
 		return nil, err
 	}
 	if create {
-		for _, suffix := range []string{evidenceSuffix, evidenceHeadSuffix, evidenceStageSuffix} {
+		for _, suffix := range []string{evidenceSuffix, evidenceHeadSuffix, evidenceStageSuffix,
+			".recovery-1", ".recovery-2", ".recovery-next", ".restore-next", ".recovery-damaged", ".recovery-damaged-journal"} {
 			if _, err := os.Lstat(absolute + suffix); !errors.Is(err, os.ErrNotExist) {
 				_ = owner.close()
 				return nil, errors.Join(ErrStorage, errSecurityEvidence, err)
 			}
 		}
 	}
-	file, err := owner.lockDatabase(absolute, create)
-	if err != nil {
+	file, fileErr := owner.lockDatabase(absolute, create)
+	if fileErr != nil && (create || owner.database != nil || !errors.Is(fileErr, os.ErrNotExist)) {
 		_ = owner.close()
-		return nil, err
+		return nil, fileErr
 	}
 	evidence, err := openSecurityEvidence(owner, absolute, identity)
 	if err != nil {
 		_ = owner.close()
-		return nil, errors.Join(ErrStorage, err)
+		return nil, errors.Join(ErrStorage, fileErr, err)
+	}
+	predecessor := evidence.current
+	if (fileErr != nil || predecessor.Fence.Member != "") && !predecessor.canRestore() {
+		_ = owner.close()
+		return nil, errors.Join(ErrStorage, errSecurityEvidence, fileErr)
 	}
 	if err := evidence.begin("open"); err != nil {
 		_ = owner.close()
 		return nil, errors.Join(ErrStorage, err)
 	}
-	store, err := openSQLiteFile(absolute, file, identity, p, source, create, evidence.installation, !evidence.current.Enrolled)
+	var store *DurableStore
+	var migration bool
+	switch {
+	case fileErr != nil || predecessor.Fence.Member != "":
+		err = fileErr
+	case !create && file.Size() < 100 && predecessor.canRestore():
+		err = errTruncatedPrimary
+	default:
+		migration = predecessor.Copy.Slot == 0 && predecessor.Primary != "" &&
+			owner.verifiedMigration(predecessor.Primary)
+		store, err = openSQLiteFile(absolute, file, identity, p, source, create, evidence.installation, !predecessor.Enrolled)
+	}
+	restored := !create && (databaseDamage(err) || predecessor.Fence.Member != "")
+	if restored {
+		store, err = evidence.restorePrimary(absolute, predecessor, p, source)
+	}
 	if err != nil {
-		err = errors.Join(err, evidence.fault(string(safetyStorageFailure)))
+		err = errors.Join(ErrStorage, err, evidence.fault(string(safetyStorageFailure)))
 		_ = owner.close()
 		return nil, err
 	}
-	s := &Service{store: store, owner: owner, evidence: evidence}
+	s := &Service{store: store, owner: owner, evidence: evidence, reopen: make(chan struct{})}
 	if err := s.verifyOwnership(); err != nil {
 		err = errors.Join(ErrStorage, err, evidence.fault(string(safetyStorageFailure)))
 		_ = s.close()
 		return nil, err
+	}
+	if restored || migration {
+		if restored {
+			err = s.completeRestore()
+		} else {
+			evidence.primary, err = s.primaryReceipt()
+		}
+		if err != nil {
+			err = errors.Join(ErrStorage, err, evidence.fault(string(safetyStorageFailure)))
+			_ = s.close()
+			return nil, err
+		}
 	}
 	if err := evidence.settle(false); err != nil {
 		_ = s.close()
@@ -166,6 +200,12 @@ func prepareService(path string, p policy.Policy, source clock.Source, create bo
 
 func (s *Service) State() ServiceState {
 	return ServiceState(s.state.Load())
+}
+
+// StorageReopen closes when a scoped storage recovery needs a new service
+// handle. The old handle remains locked and must release exclusive ownership.
+func (s *Service) StorageReopen() <-chan struct{} {
+	return s.reopen
 }
 
 func (s *Service) verifyOwnership() error {
@@ -253,7 +293,7 @@ func (s *Service) startLocked(ctx context.Context, verifier InterruptionVerifier
 			return ErrServiceLocked
 		}
 	}
-	if marker.state == safetyClean {
+	if marker.state == safetyClean && !s.evidence.restored {
 		if s.evidence.current.BlockedBy.Sequence != 0 || s.evidence.checkpoint == (evidenceCheckpoint{}) {
 			// An interrupted operation or a legacy CLEAN database still
 			// needs explicit clearance. Do not sample the clock here.
@@ -265,22 +305,29 @@ func (s *Service) startLocked(ctx context.Context, verifier InterruptionVerifier
 		if s.evidence.checkpoint != checkpointOf(marker) {
 			return fmt.Errorf("%w: clean marker does not match the security evidence: %w", ErrStorage, errSafetyState)
 		}
+		receipt, err := s.primaryReceipt()
+		if err != nil {
+			return err
+		}
 		// Consume CLEAN before a clock fault can be detected. A failed
 		// clock-fault commit during startup must not leave reusable CLEAN.
 		pending, err := s.reserveStartup(marker)
 		if err != nil {
 			return err
 		}
+		if s.evidence.current.Copy.Slot != 0 && receipt != s.evidence.current.Primary {
+			return fmt.Errorf("%w: clean SQLite does not match protected history: %w", ErrStorage, errSecurityEvidence)
+		}
 		return s.activate(pending, safetyStarted, marker.boot, nil)
 	}
-	if marker.state == safetyRunning {
+	if marker.state == safetyRunning || s.evidence.restored && marker.state == safetyClean {
 		recovered, err := s.recoverInterruption(ctx, marker, verifier, nil)
 		if recovered || err != nil {
 			return err
 		}
 	}
 	faultEvent := safetyUnsafeRestart
-	if marker.state != safetyRunning {
+	if marker.state != safetyRunning && !s.evidence.restored {
 		faultEvent = ""
 		var active bool
 		err := s.store.sqlite.transact(func(tx *sql.Tx) (error, error) {
@@ -393,13 +440,15 @@ func (s *Service) activateClock(marker safetyMarker, event safetyEvent, boot str
 	s.store.sqlite.running = running
 	s.evidence.checkpoint = checkpointOf(running)
 	s.evidence.authorityEpoch = s.evidence.epoch
+	s.evidence.restored = false
 	return nil
 }
 
 func (s *Service) ready() error {
 	record := s.evidence.current
 	if record.State != evidenceSettled || record.BlockedBy.Sequence != 0 || record.Quiescing ||
-		record.Primary == "" || record.AuthorityEpoch != s.evidence.epoch ||
+		record.Primary == "" || record.AuthorityEpoch != s.evidence.epoch || record.Copy.Slot == 0 ||
+		record.Restored || record.Fence.Member != "" || record.Copy.Primary != record.Primary ||
 		record.Checkpoint != checkpointOf(s.store.sqlite.running) {
 		return errors.Join(ErrServiceLocked, ErrStorage, errSecurityEvidence)
 	}
@@ -514,6 +563,10 @@ func (s *Service) protect(operation string, work func() error) error {
 // and ordinary denials require a durable outcome after the primary commit.
 func protectOperation[T any](s *Service, operation string, work func() (T, error)) (T, error) {
 	var zero T
+	predecessor := s.evidence.current
+	if predecessor.Fence.Member != "" {
+		return zero, ErrServiceLocked
+	}
 	if err := s.evidence.begin(operation); err != nil {
 		s.state.Store(uint32(ServiceLocked))
 		return zero, errors.Join(ErrServiceLocked, ErrStorage, err)
@@ -521,7 +574,29 @@ func protectOperation[T any](s *Service, operation string, work func() (T, error
 	if err := s.verifyOwnership(); err != nil {
 		return zero, s.lockAfterFailure(err, safetyStorageFailure)
 	}
+	if s.State() == ServiceReady || s.State() == ServiceDraining {
+		primary, err := s.primaryReceipt()
+		if err != nil || primary != predecessor.Primary {
+			return zero, s.lockAfterFailure(errors.Join(ErrStorage, errSecurityEvidence, err), safetyStorageFailure)
+		}
+		s.store.sqlite.trackRedemption = operation == "authorize" && predecessor.canRestore() &&
+			predecessor.Checkpoint == checkpointOf(s.store.sqlite.running)
+	}
 	result, err := work()
+	s.store.sqlite.trackRedemption = false
+	var uncertain *redemptionCommitFailure
+	if errors.As(err, &uncertain) {
+		s.state.Store(uint32(ServiceLocked))
+		if ownershipErr := s.verifyOwnership(); ownershipErr != nil {
+			return zero, s.lockAfterFailure(errors.Join(err, ownershipErr), safetyStorageFailure)
+		}
+		s.evidence.fence, s.evidence.fenceClock = uncertain.fence, uncertain.tail
+		if settleErr := s.evidence.settle(false); settleErr != nil {
+			return zero, s.lockAfterFailure(errors.Join(err, settleErr), safetyStorageFailure)
+		}
+		close(s.reopen)
+		return zero, errors.Join(ErrServiceLocked, err)
+	}
 	switch {
 	case errors.Is(err, ErrClockFault), errors.Is(err, ErrClockUninitialized), errors.Is(err, ErrClockObservation):
 		return zero, s.lockAfterFailure(err, safetyClockFault)
@@ -549,6 +624,14 @@ func protectOperation[T any](s *Service, operation string, work func() (T, error
 			return zero, s.lockAfterFailure(errors.Join(ErrStorage, errSecurityEvidence), safetyStorageFailure)
 		}
 	} else {
+		if s.State() == ServiceReady || s.State() == ServiceDraining ||
+			(operation == "startup" || operation == "recover") && err == nil {
+			if err := s.checkpointRecovery(primary); err != nil {
+				return zero, s.lockAfterFailure(err, safetyStorageFailure)
+			}
+		}
+		// A locked operation can commit an audit or safety transition. Its
+		// newer receipt makes a retained older recovery copy ineligible.
 		s.evidence.primary = primary
 	}
 	if err := s.evidence.settle(operation == "recover" && err == nil); err != nil {

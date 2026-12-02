@@ -162,15 +162,25 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 // SQLite DELETE-journal pager. This is a version witness, not a database
 // content digest or a freshness anchor outside local storage.
 func (s *Service) primaryReceipt() (string, error) {
+	receipt, _, err := s.owner.readPrimaryReceipt()
+	return receipt, err
+}
+
+func (o *serviceOwnership) verifiedMigration(predecessor string) bool {
+	receipt, version, err := o.readPrimaryReceipt()
+	return err == nil && receipt == predecessor && version >= 1 && version < lifecycleSchemaVersion
+}
+
+func (o *serviceOwnership) readPrimaryReceipt() (string, uint32, error) {
 	var header [100]byte
-	if _, err := s.owner.database.ReadAt(header[:], 0); err != nil {
-		return "", fmt.Errorf("%w: read SQLite version receipt: %w", ErrStorage, err)
+	if _, err := o.database.ReadAt(header[:], 0); err != nil {
+		return "", 0, fmt.Errorf("%w: read SQLite version receipt: %w", ErrStorage, err)
 	}
 	if string(header[:16]) != "SQLite format 3\x00" || header[18] != 1 || header[19] != 1 ||
 		binary.BigEndian.Uint32(header[68:72]) != evidenceApplicationID ||
 		!bytes.Equal(header[24:28], header[92:96]) {
-		return "", fmt.Errorf("%w: invalid SQLite version receipt", ErrStorage)
+		return "", 0, fmt.Errorf("%w: invalid SQLite version receipt", ErrStorage)
 	}
 	digest := sha256.Sum256(header[:])
-	return hex.EncodeToString(digest[:]), nil
+	return hex.EncodeToString(digest[:]), binary.BigEndian.Uint32(header[60:64]), nil
 }

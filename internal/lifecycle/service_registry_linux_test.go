@@ -117,7 +117,7 @@ func TestResourceSchemaV3Migration(t *testing.T) {
 
 	s = openTestService(t, path, f, false, nil)
 	var version int
-	if err := s.store.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+	if err := s.store.sqlite.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != lifecycleSchemaVersion {
 		t.Fatalf("schema version = %d, %v", version, err)
 	}
 	if _, err := s.AdapterSession(19, active, AdapterStatus); !errors.Is(err, ErrAdapterDenied) {
@@ -141,10 +141,35 @@ func downgradeFixtureV3(t *testing.T, s *Service, path string) {
 		t.Fatal(err)
 	}
 	db := rawServiceDB(t, path)
-	if _, err := db.Exec("DROP INDEX admin_grant_action; DROP TABLE resource_registry; DROP TABLE admin_events; PRAGMA user_version = 3"); err != nil {
+	if _, err := db.Exec("DROP TABLE consumption_fences; DROP TABLE storage_recovery_events; DROP INDEX admin_grant_action; DROP TABLE resource_registry; DROP TABLE admin_events; PRAGMA user_version = 3"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reconstruct a coherent migrated-version fixture. A schema downgrade
+	// with a newer protected receipt now correctly looks like stale storage.
+	owner, err := acquireServiceOwnership(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.close()
+	if _, err := owner.lockDatabase(path, false); err != nil {
+		t.Fatal(err)
+	}
+	e, err := openSecurityEvidence(owner, path, s.evidence.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.begin("open"); err != nil {
+		t.Fatal(err)
+	}
+	e.copy = recoveryCopy{}
+	e.primary, _, err = owner.readPrimaryReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settle(false); err != nil {
 		t.Fatal(err)
 	}
 }

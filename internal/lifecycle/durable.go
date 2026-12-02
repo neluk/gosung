@@ -108,7 +108,17 @@ func (s *DurableStore) Inspect(id GrantID, member, resource string) (Status, err
 	}
 	var status Status
 	err := s.sqlite.transact(func(tx *sql.Tx) (error, error) {
-		current, err := loadGrant(tx, memberDay{member: member, day: id.Day})
+		key := memberDay{member: member, day: id.Day}
+		if s.sqlite.serviceOwned {
+			fenced, err := rewardFenced(tx, key)
+			if err != nil {
+				return nil, err
+			}
+			if fenced {
+				return ErrDenied, nil
+			}
+		}
+		current, err := loadGrant(tx, key)
 		if err != nil {
 			return nil, err
 		}
@@ -186,6 +196,15 @@ func (g *grantTransaction) update(key memberDay, edit grantEdit) error {
 }
 
 func (g *grantTransaction) apply(key memberDay, edit grantEdit) (decision, failure error) {
+	if g.store != nil && g.store.sqlite.serviceOwned {
+		fenced, err := rewardFenced(g.tx, key)
+		if err != nil {
+			return nil, err
+		}
+		if fenced {
+			return ErrDenied, nil
+		}
+	}
 	before, err := loadGrant(g.tx, key)
 	if err != nil {
 		return nil, fmt.Errorf("load grant: %w", err)
@@ -197,6 +216,10 @@ func (g *grantTransaction) apply(key memberDay, edit grantEdit) (decision, failu
 	if next != nil && (before == nil || *next != *before) {
 		if err := saveGrant(g.tx, next, before == nil); err != nil {
 			return nil, fmt.Errorf("save grant: %w", err)
+		}
+		if g.store != nil && g.store.sqlite.trackRedemption && before != nil && before.state == GrantIssued &&
+			next.session == SessionActive && decision == nil {
+			g.store.sqlite.redemption = consumptionFence{key.member, rewardDay(key), next.id.Resource}
 		}
 	}
 	return decision, nil

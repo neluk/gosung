@@ -182,9 +182,8 @@ of the pair or a mismatched head denies startup without falling back to
 an older record. A SQLite enrollment mark and the installation ID in its
 policy row detect a removed pair or a pair copied from a different
 installation. The policy row also prevents an older binary from opening
-the enrolled database. The table definitions and schema version stay at
-version 4. Existing databases enroll under the same ownership and integrity
-checks. A legacy `CLEAN` marker with no verified evidence checkpoint needs
+the enrolled database. Existing databases enroll under the same ownership
+and integrity checks. A legacy `CLEAN` marker with no verified evidence checkpoint needs
 trusted recovery before it can serve.
 
 The service durably records an intent before database validation, clock
@@ -732,7 +731,7 @@ policy-local day and cutoff.
 
 ## SQLite storage
 
-Explicit provisioning initializes schema version 4, the policy metadata, and
+Explicit provisioning initializes schema version 5, the policy metadata, and
 the initial clock and service state in one transaction. An existing file
 must have a supported `PRAGMA user_version`, matching schema definitions,
 and the configured policy identity. Opening runs SQLite integrity and
@@ -766,11 +765,65 @@ timeout, foreign keys, check enforcement, recursive triggers, and synchronous
 mode to each connection. Opening verifies those settings. Transactions check
 journal mode, schema version, schema change counter, and policy identity.
 
+### Protected recovery copies
+
+Gosung keeps two alternating SQLite backup images alongside the primary in
+the protected state directory. After a change to the grant, administrator,
+clock-baseline, service or storage-recovery audit, it uses SQLite's online
+backup API to make a consistent image. It checks SQLite integrity, the
+exact schema, the installation and policy binding, the registry, the
+safety marker and grant history before syncing and publishing the image.
+The protected record and head identify the eligible image by generation,
+slot and SHA-256 digest. A clock-sample-only update advances the protected
+clock tail and primary receipt without copying the database. The previous
+image remains on disk during rotation. It cannot substitute for the
+image referenced by the current evidence.
+
+Under exclusive ownership, a missing, truncated or SQLite-reported corrupt
+primary can be restored from its exact, validated image. Gosung copies the
+image to a synced staging file, retains the first damaged primary and
+rollback journal for diagnosis, and publishes the replacement by atomic
+rename and directory sync. It rechecks the trusted historical clock tail
+and records the physical restore in SQLite. It then uses the existing
+same-boot or cross-boot interruption path to establish time and workload
+quiescence and forfeit active rewards. The durable `RUNNING` interlock and
+matching settled evidence precede `READY`. Failed validation, newer faults
+or unresolved evidence keep authorization closed. A crash after a settled
+restore can resume through normal startup. A crash during the guarded
+restore can require trusted repair.
+
+When the only unknown result is a first redemption whose commit returned
+a SQLite I/O error, Gosung can record the affected member and policy-local
+day in the protected outcome. This requires completed clock and policy checks
+and a known pre-redemption image. The service locks and the daemon reopens
+via the normal recovery path. Before authorization can resume, the restore
+records that date as unavailable across protected resources. It keeps the
+original eligibility and audit for inspection without recording a successful
+redemption. Other ambiguous operations remain locked. SQLite transaction
+acquisition retries typed lock failures at most twice after the first
+attempt. Uncertain commits are never retried in place.
+
+Images are capped at 32 MiB each, with one extra staging image during
+rotation. Restore uses a separate staging file and retains one damaged
+primary and journal. Historical records remain durable, so an installation
+that reaches the image size limit needs a trusted storage-capacity decision
+before it can continue serving. Backups add synchronized I/O and validation
+to history-changing operations. The primary, evidence pair and recovery
+images share a filesystem and device. Recovery assumes correctly acknowledged
+syncs and atomic same-directory renames. Device loss, coherent rollback
+of the entire protected directory and compromised trusted writers are
+outside the local recovery guarantee. Tests use disposable databases and
+simulated boots. Native workload quiescence and physical storage or power-loss
+recovery still need integrated verification.
+
 ### Migration and audit
 
-Opening schema versions 1 through 3 validates the prior schema, policy, and
-SQLite integrity before upgrading to version 4 in one transaction. Leases and
-service generations are volatile and use the existing version 4 schema. The
+Opening schema versions 1 through 4 validates the prior schema, policy, and
+SQLite integrity before upgrading to version 5 in one transaction. The
+version 4 upgrade adds storage-recovery audit and consumption fences.
+An enrolled version 4 primary can carry its verified receipt through that
+migration when the pre-migration receipt matches the protected head.
+Leases and service generations remain volatile. The
 version 3 upgrade adds empty registry and administrator audit tables
 without changing the service marker, clocks, rewards, or prior audits.
 A legacy resource needs explicit enrollment before adapter access.
