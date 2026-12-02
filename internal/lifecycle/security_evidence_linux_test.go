@@ -323,8 +323,64 @@ func TestSecurityEvidencePendingBlocksCleanRestart(t *testing.T) {
 	}
 }
 
+func TestSecurityEvidenceRetainsDiagnosedFaultOverOlderAmbiguity(t *testing.T) {
+	path, f := servicePath(t), serviceClock()
+	old := readyService(t, path, f)
+	if err := old.evidence.begin("authorize"); err != nil {
+		t.Fatal(err)
+	}
+	closeFixture(t, old)
+	crashServiceChild(t, path, "evidence-startup-fault-with-blocker")
+	writeFixture(t, path, []byte(strings.Repeat("damaged", 512)))
+	p := sqlitePolicy(t, "America/New_York")
+	boot := bootFixture(f, sqliteLocal(12, 15))
+	for attempt := 0; attempt < 2; attempt++ {
+		s, err := OpenServiceWithBootRecovery(context.Background(), path, p, f, boot, rejectUnexpectedVerifier(t))
+		if s != nil || !errors.Is(err, ErrStorage) {
+			t.Fatalf("attempt %d recovered with unresolved fault: %p, %v", attempt, s, err)
+		}
+		var record evidenceRecord
+		if err := json.Unmarshal(evidenceBytes(t, path+evidenceSuffix), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.BlockedBy.Reason != "clock:"+string(faultDrift) {
+			t.Fatalf("attempt %d dropped the diagnosed clock fault: %+v", attempt, record.BlockedBy)
+		}
+	}
+}
+
 func runEvidenceCrashChild(t *testing.T, path, mode string, waitForKill func()) {
 	f := serviceClock()
+	if mode == "evidence-startup-fault-with-blocker" {
+		sampled := false
+		source := testClockFunc(func() (clock.Observation, error) {
+			sampled = true
+			return f.Observe()
+		})
+		s, err := prepareService(path, sqlitePolicy(t, "America/New_York"), source, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		serviceCommitHook(t, s, func() int {
+			if sampled {
+				return 1
+			}
+			return 0
+		})
+		f.advance(time.Minute, time.Minute+3*time.Second)
+		if err := s.start(); !errors.Is(err, ErrStorage) {
+			t.Fatalf("startup clock fault commit = %v", err)
+		}
+		assertClockSQLCount(t, s.store, "SELECT count(*) FROM clock_events WHERE kind='fault'", 0)
+		record := readServiceEvidence(t, s)
+		if record.State != evidenceFaulted || record.Reason != "clock:"+string(faultDrift) ||
+			record.BlockedBy.Reason != "unresolved" {
+			t.Fatalf("fixture did not record a newer clock fault: %+v", record)
+		}
+		waitForKill()
+		return
+	}
 	s := readyService(t, path, f)
 	id := serviceIssue(t, s, "subject")
 	replace := s.evidence.replaceFile

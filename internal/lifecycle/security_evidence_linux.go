@@ -335,7 +335,12 @@ func (e *securityEvidence) publish(next evidenceRecord) error {
 
 func (e *securityEvidence) begin(operation string) error {
 	next := e.current
-	if next.State == evidenceFaulted && next.BlockedBy.Sequence == 0 {
+	// Keep a diagnosed clock fault when a generic blocker is already
+	// present. The new reference commits to the prior record, including
+	// its blocker, and remains outstanding until trusted clearance.
+	strongerClockFault := strings.HasPrefix(next.Reason, "clock:") &&
+		!strings.HasPrefix(next.BlockedBy.Reason, "clock:")
+	if next.State == evidenceFaulted && (next.BlockedBy.Sequence == 0 || strongerClockFault) {
 		next.BlockedBy = evidenceReference{next.Sequence, e.digest, next.Reason}
 	} else if next.BlockedBy.Sequence == 0 && (next.State == evidencePending || next.Quiescing && next.Epoch != e.epoch) {
 		next.BlockedBy = evidenceReference{next.Sequence, e.digest, "unresolved"}
