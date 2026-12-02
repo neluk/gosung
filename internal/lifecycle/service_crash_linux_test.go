@@ -194,6 +194,8 @@ func TestServiceSubprocessHelper(t *testing.T) {
 	}
 	path, f := os.Getenv(serviceChildPath), serviceClock()
 	switch mode {
+	case "integrated-redemption":
+		runIntegratedRedemptionChild(t, path, waitForKill)
 	case "fault-write":
 		s := readyService(t, path, f)
 		active := serviceIssue(t, s, "active")
