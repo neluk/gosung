@@ -50,13 +50,18 @@ func groupPath(run, id string) (string, error) {
 	if !lease.ValidToken(run) {
 		return "", errors.New("invalid disposable run identifier")
 	}
-	if len(id) != 64 {
+	if !validContainerID(id) {
 		return "", errors.New("expected full Docker container ID")
 	}
-	if raw, err := hex.DecodeString(id); err != nil || hex.EncodeToString(raw) != id {
-		return "", errors.New("invalid Docker container ID")
+	return filepath.Join("/sys/fs/cgroup", (ChromeRun{ID: run}).WorkloadSlice(), "docker-"+id+".scope"), nil
+}
+
+func validContainerID(id string) bool {
+	if len(id) != 64 {
+		return false
 	}
-	return filepath.Join("/sys/fs/cgroup", "gosungchrome"+run+".slice", "docker-"+id+".scope"), nil
+	raw, err := hex.DecodeString(id)
+	return err == nil && hex.EncodeToString(raw) == id
 }
 
 // Kill verifies cgroup emptiness after requesting an atomic, recursive kernel

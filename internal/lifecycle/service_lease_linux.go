@@ -19,11 +19,7 @@ func (s *Service) WatchdogLease(uid uint32, request lease.Request, timing lease.
 	if uid == 0 || uid == ^uint32(0) || !request.Valid() || !timing.Valid() {
 		return lease.Grant{}, ErrInvalidInput
 	}
-	wallDay, _ := time.Parse(time.DateOnly, request.Scope.Day)
-	id := GrantID{
-		Member: request.Scope.Member, Resource: request.Scope.Resource,
-		Day: policy.Date{Year: wallDay.Year(), Month: wallDay.Month(), Day: wallDay.Day()},
-	}
+	id := scopeGrantID(request.Scope)
 	return authorize(s, func(store *DurableStore) (lease.Grant, error) {
 		if request.Generation != "" && request.Generation != s.generation {
 			return lease.Grant{}, ErrDenied
@@ -43,12 +39,8 @@ func (s *Service) WatchdogLease(uid uint32, request lease.Request, timing lease.
 				if g == nil || g.id != id || g.session != SessionActive {
 					return nil, ErrDenied
 				}
-				next := *g
-				day, err := store.policy.CalendarDay(sample.wallHigh)
+				next, err := checkLeaseSession(store, id, g, sample)
 				if err != nil {
-					return nil, err
-				}
-				if err := next.evaluate(store.policy, id, day, sample.Wall, &sample); err != nil {
 					return nil, err
 				}
 				if next.session != SessionActive {
@@ -77,6 +69,22 @@ func (s *Service) WatchdogLease(uid uint32, request lease.Request, timing lease.
 		}
 		return result, nil
 	})
+}
+
+func scopeGrantID(scope lease.Scope) GrantID {
+	wallDay, _ := time.Parse(time.DateOnly, scope.Day)
+	return GrantID{Member: scope.Member, Resource: scope.Resource,
+		Day: policy.Date{Year: wallDay.Year(), Month: wallDay.Month(), Day: wallDay.Day()}}
+}
+
+func checkLeaseSession(store *DurableStore, id GrantID, g *grant, sample clockView) (grant, error) {
+	next := *g
+	day, err := store.policy.CalendarDay(sample.wallHigh)
+	if err != nil {
+		return grant{}, err
+	}
+	err = next.evaluate(store.policy, id, day, sample.Wall, &sample)
+	return next, err
 }
 
 // One immutable redemption exists per grant. The fingerprint explicitly

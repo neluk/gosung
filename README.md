@@ -251,7 +251,8 @@ invalidation for the identified installation and prior epoch and account for
 unresolved faults in independent enforcement. The current IPC server is not
 a verifier for a previous process. Expired leases and stale-generation denial
 are separate enforcement mechanisms. The Chrome supervisor does not yet
-provide native recovery proof.
+provide complete native recovery proof. The optional Chrome inventory and
+verifier below implement the trusted adapter boundary for one resource.
 
 With proof established, the service rechecks the primary version, marker and
 original clock. One SQLite transaction forfeits interrupted active rewards,
@@ -320,6 +321,45 @@ record, or a service without read access to it, leaves the daemon waiting.
 Later native acceptance must verify synchronization and workload proof across
 an actual reboot. Backup restoration and supervisor deployment are separate
 work.
+
+#### Protected Chrome run inventory
+
+Trusted hosting code can obtain a run binding through `Service.BindWorkload`
+after explicit redemption on a service with one enrolled resource covering
+its redemption history. The binding identifies the installation, authority
+epoch, boot, `RUNNING` checkpoint, member, policy day, enrollment, immutable
+redemption fingerprint and current lease generation. It carries no lease or
+admission rights. No IPC request can supply a binding or a recovery proof.
+
+The local Chrome adapter keeps one protected run slot per inventory. The
+supervisor explicitly provisions a fresh inventory in its own private
+directory with protected ancestors. A file-synced reservation and atomic
+rename followed by directory sync precede the workload creation callback.
+The opaque run ID determines the supervisor unit, workload slice and Docker
+name and label. The creation receipt adds the full immutable container ID.
+Interrupted publication, missing records, conflicting identities and busy
+ownership retain denial. A verified prior run can be replaced only by a
+binding from a later service authority. Keep the directory outside workload
+and member mounts and protect it from replacement by other users.
+
+`ChromeQuiescenceVerifier` durably fences further inventory launches for the
+prior epoch. It requires an independent trusted supervisor to settle pending
+creation, permanently fence old publishers and permits, close browser and
+broker admission and network paths, and resolve independent fault evidence.
+It separately checks the local Docker daemon for absence by reserved name,
+label and recorded full ID, including stopped containers, and verifies that
+the dedicated supervisor unit and workload slice have no remaining processes.
+Missing or inconsistent evidence, an unresolved independent fault or an
+unavailable runtime check retains lockdown. The verifier uses read-only
+runtime queries. The hosting supervisor owns any needed scoped cleanup.
+
+Phase 2A tests these boundaries with disposable subprocesses, simulated
+boots and trusted fixture observations. Native deployment still needs the
+independent supervisor, run-bound watchdog acquisition and verified fencing
+of broker and network paths. The stock daemon supplies no Chrome verifier
+and retains its existing enrolled recovery restriction. The five-second
+maximum lease and two-second renewal interval are unchanged. The separate
+five-second contained graceful shutdown belongs to later lifecycle work.
 
 ### Shutdown and trusted recovery
 

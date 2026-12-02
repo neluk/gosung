@@ -22,6 +22,9 @@ type InterruptedService struct {
 	Epoch        string
 	BootID       string
 	SafetyEvent  int64
+	// Resource is populated only if one enrollment covers all recorded
+	// workload exposure. A verifier for one resource must require it.
+	Resource Resource
 }
 
 // InterruptionVerifier is supplied by trusted hosting code with independent
@@ -61,6 +64,9 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 		return false, nil
 	}
 
+	previous := InterruptedService{
+		Installation: record.Installation, Epoch: record.AuthorityEpoch, BootID: marker.boot, SafetyEvent: marker.event,
+	}
 	var mayHaveWorkload bool
 	err := s.store.sqlite.transact(func(tx *sql.Tx) (error, error) {
 		current, err := loadSafety(tx)
@@ -102,6 +108,10 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 			OR EXISTS (SELECT 1 FROM admin_events WHERE kind = 'enrolled')
 			OR EXISTS (SELECT 1 FROM grants WHERE grant_state = 'redeemed')
 			OR EXISTS (SELECT 1 FROM lifecycle_events WHERE kind = 'redeemed')`).Scan(&mayHaveWorkload)
+		if err != nil || !mayHaveWorkload || verifier == nil {
+			return nil, err
+		}
+		previous.Resource, err = singleWorkloadResource(tx)
 		return nil, err
 	})
 	if err != nil {
@@ -137,9 +147,7 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 		if err := proofCtx.Err(); err != nil {
 			return false, errors.Join(ErrQuiescence, err)
 		}
-		if err := verifier.VerifyQuiescence(proofCtx, InterruptedService{
-			Installation: record.Installation, Epoch: record.AuthorityEpoch, BootID: marker.boot, SafetyEvent: marker.event,
-		}); err != nil {
+		if err := verifier.VerifyQuiescence(proofCtx, previous); err != nil {
 			return false, errors.Join(ErrQuiescence, err)
 		}
 		if err := proofCtx.Err(); err != nil {
@@ -154,6 +162,24 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 		targetBoot = boot.target
 	}
 	return true, s.activateClock(marker, safetyRecovered, targetBoot, nil, bootCheck)
+}
+
+// A resource can cover the whole installation only if every redemption in
+// authoritative history refers to its immutable enrollment.
+func singleWorkloadResource(tx *sql.Tx) (Resource, error) {
+	var id string
+	err := tx.QueryRow(`SELECT r.id FROM resource_registry r
+		WHERE (SELECT count(*) FROM resource_registry) = 1
+		AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.grant_state = 'redeemed' AND g.resource <> r.id)
+		AND NOT EXISTS (SELECT 1 FROM lifecycle_events e JOIN grants g USING (member, reward_day)
+			WHERE e.kind = 'redeemed' AND g.resource <> r.id)`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Resource{}, nil
+	}
+	if err != nil {
+		return Resource{}, err
+	}
+	return loadResource(tx, id)
 }
 
 // primaryReceipt correlates the evidence with the committed SQLite version

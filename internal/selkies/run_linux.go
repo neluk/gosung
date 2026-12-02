@@ -230,7 +230,7 @@ func managerNotifier(ctx context.Context, c Config) (*net.UnixConn, error) {
 		pid != "" && pid != strconv.Itoa(os.Getpid()) {
 		return nil, errors.New("systemd supervisor watchdog (250ms–1s) is required")
 	}
-	unit := "gosungchrome" + c.RunID + ".service"
+	unit := (ChromeRun{ID: c.RunID}).SupervisorUnit()
 	membership, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil || string(membership) != "0::/system.slice/"+unit+"\n" {
 		return nil, errors.New("supervisor must run in its dedicated systemd unit")
