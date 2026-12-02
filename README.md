@@ -132,7 +132,7 @@ remaining authorization time.
 | --- | --- |
 | `UNINITIALIZED` | Explicit trusted initialization is required. A clock baseline alone cannot initialize the service. |
 | `CLEAN` | The previous service verified shutdown and certified quiescence. Startup must still verify the clock and reconcile rewards. |
-| `RUNNING` | The owning instance has claimed startup or is serving. Every authorization transaction checks the verified running marker committed by that instance. Any `RUNNING` marker seen by a new owner signals unsafe termination. |
+| `RUNNING` | The owning instance has claimed startup or is serving. Every authorization transaction checks the verified running marker committed by that instance. A replacement must qualify the previous epoch for recovery before authorizing. |
 | `FAULTED` | Trusted recovery is required across restarts. |
 
 `OpenService` opens an existing database. `CreateService` explicitly provisions
@@ -197,14 +197,18 @@ still describes an unresolved interval. Successful results require a
 committed primary operation, verified ownership and a synced evidence
 outcome. Ordinary diagnostic or startup operations carry any unresolved
 predecessor forward. Trusted recovery can clear it after the existing
-recovery transaction succeeds and its evidence outcome is durable.
+recovery transaction succeeds and its evidence outcome is durable. Settled
+operations also carry a receipt derived from the committed SQLite file header.
+It detects a stale evidence pair whose SQLite version has advanced. The
+receipt uses the existing rollback-journal change counter and adds no SQLite
+write or schema change.
 
 This is a record of the current disposition, an outstanding predecessor
 and the most recent linked clearance. SQLite remains the durable audit
-history and source of grant consumption. Evidence checks do not relax
-mandatory administrator recovery after an unsafe restart. Invalid or
-missing evidence requires trusted offline investigation. Recreating files
-from a stale copy can erase evidence of a fault.
+history and source of grant consumption. Unresolved evidence or a recorded
+fault still requires trusted clearance. Invalid or missing evidence requires
+trusted offline investigation. Recreating files from a stale copy can erase
+evidence of a fault.
 
 The protocol assumes the filesystem and device honor successful sync and
 preserve atomic renames across a crash. The evidence and SQLite writes use
@@ -231,11 +235,45 @@ evidence. Only then does the in-process service become `READY`. A clean
 restart on the same boot can resume still-valid durable sessions with their
 original deadlines.
 
-A replacement that sees `RUNNING` atomically records `FAULTED` and
-permanently forfeits outstanding active rewards. This preserves consumed daily
-keys, original deadlines, terminal sessions, and valid unredeemed grants.
-A changed boot identifier retains the separate clock lockdown behavior.
-An unsafe marker cannot be cleared by a clock correction or ordinary restart.
+#### Verified same-boot interruption recovery
+
+A replacement starts `LOCKED`. It can recover a previous `RUNNING` epoch
+when the settled evidence matches the verified safety event, authority epoch
+and committed SQLite version, carries no pending shutdown or unresolved
+operation or fault, and the original boot and clock baseline still validate.
+Older evidence without these receipts cannot qualify an interrupted epoch.
+
+Before starting new authorization the service must establish that earlier
+authorization and workloads are unusable. The stock daemon qualifies only
+when protected state and audit exclude prior resource enrollment and reward
+redemption. For other cases, trusted hosting code can supply an
+`InterruptionVerifier` to `OpenServiceWithRecovery`. It must certify
+invalidation for the identified installation and prior epoch and account for
+unresolved faults in independent enforcement. The current IPC server is not
+a verifier for a previous process. Expired leases and stale-generation denial
+are separate enforcement mechanisms. The Chrome supervisor does not yet
+provide native recovery proof.
+
+With proof established, the service rechecks the primary version, marker and
+original clock. One SQLite transaction forfeits interrupted active rewards,
+reconciles expired eligibility and commits a new verified `RUNNING` marker.
+The audit contains a `recovered` event immediately after the previous verified
+`RUNNING` event. Trusted administrator recovery first records or observes
+`FAULTED`. The operation keeps original deadlines, terminal records,
+enrollments and consumed keys. A fresh service generation becomes active only
+after the outcome is durable.
+
+A crash during an armed recovery can leave a pending intent or a mismatched
+record and head. Neither permits a subsequent automatic activation. A crash
+after a fully settled outcome can be reconciled again without repeating
+forfeiture. SQLite can wait for a transient lock holder within its existing
+busy timeout. An uncertain storage or commit result remains locked.
+
+When automatic recovery cannot qualify a valid `RUNNING` marker, the legacy
+lockdown path still forfeits active rewards when SQLite permits. A changed
+boot identifier triggers clock lockdown and requires trusted recovery.
+Cross-boot synchronization, backup restoration and production supervisor
+integration remain separate work.
 
 ### Shutdown and trusted recovery
 

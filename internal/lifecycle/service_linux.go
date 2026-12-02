@@ -83,11 +83,17 @@ func OpenServiceWithClock(path string, p policy.Policy, source clock.Source, pro
 }
 
 func openService(path string, p policy.Policy, source clock.Source, create bool) (*Service, error) {
+	return openServiceWithRecovery(context.Background(), path, p, source, create, nil)
+}
+
+func openServiceWithRecovery(ctx context.Context, path string, p policy.Policy, source clock.Source, create bool,
+	verifier InterruptionVerifier,
+) (*Service, error) {
 	s, err := prepareService(path, p, source, create)
 	if err != nil {
 		return nil, err
 	}
-	err = s.start()
+	err = s.startWithRecovery(ctx, verifier)
 	if create && err == ErrServiceLocked {
 		err = nil
 	}
@@ -190,14 +196,23 @@ func (s *Service) safetyMarker() (safetyMarker, error) {
 }
 
 func (s *Service) start() error {
-	err := s.protect("startup", s.startLocked)
+	return s.startWithRecovery(context.Background(), nil)
+}
+
+func (s *Service) startWithRecovery(ctx context.Context, verifier InterruptionVerifier) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.shuttingDown || s.State() != ServiceLocked {
+		return ErrServiceLocked
+	}
+	err := s.protect("startup", func() error { return s.startLocked(ctx, verifier) })
 	if err == nil {
 		return s.ready()
 	}
 	return err
 }
 
-func (s *Service) startLocked() error {
+func (s *Service) startLocked(ctx context.Context, verifier InterruptionVerifier) error {
 	marker, err := s.safetyMarker()
 	if err != nil {
 		return err
@@ -221,6 +236,12 @@ func (s *Service) startLocked() error {
 			return err
 		}
 		return s.activate(pending, safetyStarted, marker.boot, nil)
+	}
+	if marker.state == safetyRunning {
+		recovered, err := s.recoverInterruption(ctx, marker, verifier)
+		if recovered || err != nil {
+			return err
+		}
 	}
 	faultEvent := safetyUnsafeRestart
 	if marker.state != safetyRunning {
@@ -331,12 +352,14 @@ func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string, 
 	}
 	s.store.sqlite.running = running
 	s.evidence.checkpoint = checkpointOf(running)
+	s.evidence.authorityEpoch = s.evidence.epoch
 	return nil
 }
 
 func (s *Service) ready() error {
 	record := s.evidence.current
 	if record.State != evidenceSettled || record.BlockedBy.Sequence != 0 || record.Quiescing ||
+		record.Primary == "" || record.AuthorityEpoch != s.evidence.epoch ||
 		record.Checkpoint != checkpointOf(s.store.sqlite.running) {
 		return errors.Join(ErrServiceLocked, ErrStorage, errSecurityEvidence)
 	}
@@ -347,7 +370,10 @@ func (s *Service) ready() error {
 
 func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot string, actor *uint32) (safetyMarker, error) {
 	var next safetyMarker
-	recoverClock := event == safetyInitialized || event == safetyRecovered
+	// A recovery with a boot constraint is an interrupted RUNNING epoch.
+	// It must validate the existing clock and cannot replace its baseline.
+	recoverClock := event == safetyInitialized || event == safetyRecovered && boot == ""
+	interruption := event == safetyRecovered && boot != ""
 	err := s.store.sqlite.withClockPrepared(recoverClock, func(tx *sql.Tx) error {
 		current, err := loadSafety(tx)
 		if err != nil {
@@ -355,6 +381,15 @@ func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot s
 		}
 		if current != marker {
 			return errSafetyState
+		}
+		if interruption {
+			primary, err := s.primaryReceipt()
+			if err != nil {
+				return err
+			}
+			if primary != s.evidence.primary {
+				return fmt.Errorf("%w: SQLite changed during interruption verification", errSecurityEvidence)
+			}
 		}
 		if err := verifyRegistry(tx); err != nil {
 			return err
@@ -374,6 +409,11 @@ func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot s
 	}, func(tx *sql.Tx, sample clockView) (error, error) {
 		if boot != "" && boot != sample.BootID {
 			return nil, errSafetyState
+		}
+		if interruption {
+			if err := forfeitServiceSessions(tx); err != nil {
+				return nil, err
+			}
 		}
 		if err := verifyServiceGrants(tx, s.store.policy, &sample); err != nil {
 			if errors.Is(err, errInvalidTiming) {
@@ -456,6 +496,11 @@ func protectOperation[T any](s *Service, operation string, work func() (T, error
 	if err := s.verifyOwnership(); err != nil {
 		return zero, s.lockAfterFailure(err, safetyStorageFailure)
 	}
+	primary, receiptErr := s.primaryReceipt()
+	if receiptErr != nil {
+		return zero, s.lockAfterFailure(receiptErr, safetyStorageFailure)
+	}
+	s.evidence.primary = primary
 	if err := s.evidence.settle(operation == "recover" && err == nil); err != nil {
 		// The operation may already have committed. Never release its
 		// result or retry it as a fresh operation.
@@ -592,6 +637,7 @@ func (s *Service) Shutdown(ctx context.Context, quiescer AuthorizationQuiescer) 
 		clean, err := s.clockTransition(marker, safetyShutdown, marker.boot, nil)
 		if err == nil {
 			s.evidence.checkpoint = checkpointOf(clean)
+			s.evidence.authorityEpoch = ""
 			s.evidence.quiescing = false
 		}
 		return err

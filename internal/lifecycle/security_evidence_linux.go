@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,23 +63,29 @@ type evidenceRecord struct {
 	Checkpoint   evidenceCheckpoint
 	BlockedBy    evidenceReference
 	Cleared      evidenceReference
+	// These fields are absent in Phase 1B evidence. Opening SQLite must
+	// preserve the prior receipt until startup classifies that predecessor.
+	Primary        string `json:",omitempty"`
+	AuthorityEpoch string `json:",omitempty"`
 }
 
 // securityEvidence is owned by the service directory lock and serialized by
 // Service.mu after open. The head witnesses the exact record. A mismatch has
 // no fallback, including to an apparently settled older record.
 type securityEvidence struct {
-	owner        *serviceOwnership
-	base         string
-	epoch        string
-	installation string
-	policy       string
-	current      evidenceRecord
-	digest       [sha256.Size]byte
-	checkpoint   evidenceCheckpoint
-	quiescing    bool
-	writeErr     error
-	replaceFile  func(string, []byte) error
+	owner          *serviceOwnership
+	base           string
+	epoch          string
+	installation   string
+	policy         string
+	current        evidenceRecord
+	digest         [sha256.Size]byte
+	checkpoint     evidenceCheckpoint
+	primary        string
+	authorityEpoch string
+	quiescing      bool
+	writeErr       error
+	replaceFile    func(string, []byte) error
 }
 
 func openSecurityEvidence(owner *serviceOwnership, path, policyIdentity string) (*securityEvidence, error) {
@@ -108,6 +115,7 @@ func openSecurityEvidence(owner *serviceOwnership, path, policyIdentity string) 
 	e.installation = record.Installation
 	e.current, e.digest = record, digest
 	e.checkpoint = record.Checkpoint
+	e.primary, e.authorityEpoch = record.Primary, record.AuthorityEpoch
 	return e, nil
 }
 
@@ -156,6 +164,16 @@ func (r evidenceRecord) valid() bool {
 		if c.Event <= 0 || c.State != safetyClean && c.State != safetyRunning || !clock.ValidBootID(c.Boot) {
 			return false
 		}
+	}
+	if r.Primary != "" {
+		digest, err := hex.DecodeString(r.Primary)
+		if err != nil || len(digest) != sha256.Size || hex.EncodeToString(digest) != r.Primary {
+			return false
+		}
+	}
+	if r.AuthorityEpoch != "" && (!lease.ValidToken(r.AuthorityEpoch) ||
+		r.Primary == "" || r.Checkpoint.State != safetyRunning) {
+		return false
 	}
 	switch r.State {
 	case evidencePending:
@@ -307,6 +325,7 @@ func (e *securityEvidence) settle(clear bool) error {
 	}
 	next.State, next.Enrolled = evidenceSettled, true
 	next.Checkpoint, next.Quiescing = e.checkpoint, e.quiescing
+	next.Primary, next.AuthorityEpoch = e.primary, e.authorityEpoch
 	if clear {
 		next.Quiescing = false
 		if next.BlockedBy.Sequence != 0 {

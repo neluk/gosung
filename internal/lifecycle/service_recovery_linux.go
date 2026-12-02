@@ -1,0 +1,143 @@
+package lifecycle
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	"gosung/internal/clock"
+	"gosung/internal/policy"
+)
+
+// InterruptedService identifies the previously authorized service epoch. It
+// is derived from protected state, never from a member or adapter request.
+type InterruptedService struct {
+	Installation string
+	Epoch        string
+	BootID       string
+	SafetyEvent  int64
+}
+
+// InterruptionVerifier is supplied by trusted hosting code with independent
+// workload visibility. Success certifies that every previous publisher, gate,
+// lease and workload for this installation is unusable and stays fenced
+// through activation, and that independent enforcement left no unresolved
+// security fault. The verifier must honor cancellation and must not call
+// back into the recovering Service. A new IPC server, elapsed lease time, or
+// absence of a controller process is insufficient proof.
+type InterruptionVerifier interface {
+	VerifyQuiescence(context.Context, InterruptedService) error
+}
+
+// OpenServiceWithRecovery enables a trusted implementation to establish
+// quiescence for installations with potentially live workloads. Without an
+// external verifier, the existing open APIs can only prove quiescence when
+// protected state excludes prior resource enrollment and redemption.
+func OpenServiceWithRecovery(ctx context.Context, path string, p policy.Policy, source clock.Source,
+	verifier InterruptionVerifier,
+) (*Service, error) {
+	if ctx == nil {
+		return nil, ErrInvalidInput
+	}
+	return openServiceWithRecovery(ctx, path, p, source, false, verifier)
+}
+
+// recoverInterruption runs with startup's intent armed and before publication.
+// If the predecessor cannot qualify, the caller retains the legacy unsafe
+// restart path. A checked failure during recovery propagates as a fault.
+func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, verifier InterruptionVerifier) (bool, error) {
+	record := s.evidence.current
+	if record.BlockedBy.Sequence != 0 || record.Quiescing || record.Primary == "" || record.AuthorityEpoch == "" ||
+		record.Checkpoint != checkpointOf(marker) {
+		return false, nil
+	}
+
+	var mayHaveWorkload bool
+	err := s.store.sqlite.transact(func(tx *sql.Tx) (error, error) {
+		current, err := loadSafety(tx)
+		if err != nil {
+			return nil, err
+		}
+		if current != marker {
+			return nil, errSafetyState
+		}
+		primary, err := s.primaryReceipt()
+		if err != nil {
+			return nil, err
+		}
+		if primary != record.Primary {
+			return nil, fmt.Errorf("%w: interrupted epoch does not match the committed SQLite version", errSecurityEvidence)
+		}
+		if err := verifyRegistry(tx); err != nil {
+			return nil, err
+		}
+		if err := verifyServiceGrants(tx, s.store.policy, nil); err != nil {
+			return nil, err
+		}
+		err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM resource_registry)
+			OR EXISTS (SELECT 1 FROM admin_events WHERE kind = 'enrolled')
+			OR EXISTS (SELECT 1 FROM grants WHERE grant_state = 'redeemed')
+			OR EXISTS (SELECT 1 FROM lifecycle_events WHERE kind = 'redeemed')`).Scan(&mayHaveWorkload)
+		return nil, err
+	})
+	if err != nil {
+		return false, err
+	}
+	if verifier == nil && mayHaveWorkload {
+		return false, nil
+	}
+	if err := s.store.CheckClock(); err != nil {
+		return false, err
+	}
+	// The preliminary clock check may durably advance its high-water mark.
+	// Recheck this exact primary version inside the final transaction, after
+	// the verifier has run and before the clock is sampled again.
+	s.evidence.primary, err = s.primaryReceipt()
+	if err != nil {
+		return false, err
+	}
+	if verifier != nil {
+		proofCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := proofCtx.Err(); err != nil {
+			return false, errors.Join(ErrQuiescence, err)
+		}
+		if err := verifier.VerifyQuiescence(proofCtx, InterruptedService{
+			Installation: record.Installation, Epoch: record.AuthorityEpoch, BootID: marker.boot, SafetyEvent: marker.event,
+		}); err != nil {
+			return false, errors.Join(ErrQuiescence, err)
+		}
+		if err := proofCtx.Err(); err != nil {
+			return false, errors.Join(ErrQuiescence, err)
+		}
+	}
+	// A recovered event with a RUNNING predecessor identifies automatic
+	// interruption recovery. Trusted administrator recovery first transitions
+	// an interrupted RUNNING marker to FAULTED and has a different predecessor.
+	return true, s.activate(marker, safetyRecovered, marker.boot, nil)
+}
+
+// primaryReceipt correlates the evidence with the committed SQLite version
+// under exclusive ownership, without an additional SQLite write. The file
+// header's change counter and version-valid-for field are maintained by the
+// SQLite DELETE-journal pager. This is a version witness, not a database
+// content digest or a freshness anchor outside local storage.
+func (s *Service) primaryReceipt() (string, error) {
+	var header [100]byte
+	if _, err := s.owner.database.ReadAt(header[:], 0); err != nil {
+		return "", fmt.Errorf("%w: read SQLite version receipt: %w", ErrStorage, err)
+	}
+	if string(header[:16]) != "SQLite format 3\x00" || header[18] != 1 || header[19] != 1 ||
+		binary.BigEndian.Uint32(header[68:72]) != evidenceApplicationID ||
+		!bytes.Equal(header[24:28], header[92:96]) {
+		return "", fmt.Errorf("%w: invalid SQLite version receipt", ErrStorage)
+	}
+	digest := sha256.Sum256(header[:])
+	return hex.EncodeToString(digest[:]), nil
+}
