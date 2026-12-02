@@ -172,7 +172,7 @@ func (r evidenceRecord) valid() bool {
 		}
 	}
 	if r.AuthorityEpoch != "" && (!lease.ValidToken(r.AuthorityEpoch) ||
-		r.Primary == "" || r.Checkpoint.State != safetyRunning) {
+		r.Primary == "" || r.Checkpoint.State != safetyRunning && r.Checkpoint.State != safetyClean) {
 		return false
 	}
 	switch r.State {

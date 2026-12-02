@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"gosung/internal/clock"
 	"gosung/internal/ipc"
 	"gosung/internal/lease"
 	"gosung/internal/lifecycle"
@@ -47,12 +48,16 @@ func serve(dbPath, policyPath, directory string, gid uint32, provision bool, tim
 	}
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	open := lifecycle.OpenService
+	var service *lifecycle.Service
 	if provision {
-		open = lifecycle.CreateService
+		service, err = lifecycle.CreateService(dbPath, p)
+	} else {
+		service, err = lifecycle.OpenServiceWithBootRecovery(signals, dbPath, p, clock.Native{}, clock.Timesyncd{}, nil)
 	}
-	service, err := open(dbPath, p)
 	if service == nil {
+		if signals.Err() != nil && errors.Is(err, signals.Err()) {
+			return nil
+		}
 		return err
 	}
 	if err != nil {

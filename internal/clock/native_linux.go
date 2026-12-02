@@ -5,6 +5,16 @@ package clock
 /*
 #include <stdint.h>
 #include <time.h>
+#include <sys/timex.h>
+
+static int gosung_synchronized(void) {
+	struct timex state = {0};
+	int result = adjtimex(&state);
+	if (result < 0)
+		return -1;
+	// Wait through leap handling, clock errors and unsynchronized holdover.
+	return result == TIME_OK && !(state.status & (STA_UNSYNC | STA_CLOCKERR));
+}
 
 // Capture the bracket in one cgo call. The middle read has no Go monotonic
 // component and CLOCK_BOOTTIME includes time spent suspended.
@@ -37,14 +47,31 @@ import (
 // Native observes the local Linux kernel clocks and boot identifier.
 type Native struct{}
 
-func (Native) Observe() (Observation, error) {
+func (Native) BootID() (string, error) {
 	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
-		return Observation{}, fmt.Errorf("read kernel boot identifier: %w", err)
+		return "", fmt.Errorf("read kernel boot identifier: %w", err)
 	}
 	id := strings.TrimSuffix(string(data), "\n")
 	if !ValidBootID(id) {
-		return Observation{}, fmt.Errorf("invalid kernel boot identifier")
+		return "", ErrInvalidBootID
+	}
+
+	return id, nil
+}
+
+func (Native) Synchronized() (bool, error) {
+	result, err := C.gosung_synchronized()
+	if result < 0 {
+		return false, fmt.Errorf("read kernel synchronization state: %w", err)
+	}
+	return result == 1, nil
+}
+
+func (n Native) Observe() (Observation, error) {
+	id, err := n.BootID()
+	if err != nil {
+		return Observation{}, err
 	}
 
 	// Retry an overlong bracket if the process was preempted or the host slept

@@ -270,10 +270,57 @@ forfeiture. SQLite can wait for a transient lock holder within its existing
 busy timeout. An uncertain storage or commit result remains locked.
 
 When automatic recovery cannot qualify a valid `RUNNING` marker, the legacy
-lockdown path still forfeits active rewards when SQLite permits. A changed
-boot identifier triggers clock lockdown and requires trusted recovery.
-Cross-boot synchronization, backup restoration and production supervisor
-integration remain separate work.
+lockdown path still forfeits active rewards when SQLite permits. Opening
+without a trusted boot synchronizer retains the previous changed-boot
+lockdown behavior.
+
+#### Verified cross-boot recovery
+
+The Linux daemon uses `OpenServiceWithBootRecovery` with the installed
+`systemd-timesyncd` provider. A qualified `CLEAN` or `RUNNING` predecessor
+can recover after a boot change. The protected evidence, ownership, SQLite
+receipt and prior clock history must still agree. An older `CLEAN` checkpoint
+with no previous authority epoch can qualify only when protected history
+excludes any prior resource enrollment or redemption.
+
+Before the daemon listens for local requests it waits, if necessary, for
+two operating-system observations. It reads a current-boot initial
+synchronization record from the local system journal via
+`/usr/bin/journalctl`, checking the trusted boot, service unit, executable
+and transport fields. It also checks Linux synchronization status through
+a read-only `adjtimex` query. Projecting the journal's corrected wall
+timestamp along its same-boot `CLOCK_BOOTTIME` timestamp gives a reference
+that a plausible local wall timestamp or synchronization flag alone cannot
+provide. The current wall clock and the reference must agree within the
+existing inclusive ±2 s tolerance, and neither can roll back beyond that
+tolerance relative to protected historical time. Setup pauses within a
+seven-second buffer around policy midnight or cutoff while the calendar
+decision is uncertain. No pre-synchronization wall sample can start a reward.
+
+Missing or temporarily unreadable synchronization evidence keeps Gosung
+locked and retrying without an administrator request. A settled synchronization
+wait retains the prior primary receipt and clock baseline. Cancellable
+readiness polls back off from one to ten seconds. A coherent reference that
+contradicts the current wall clock or protected history triggers lockdown.
+An unresolved intent, bad storage or recorded fault still bars recovery.
+
+The workload verifier contract applies across boots. A new boot or expired
+permit cannot prove that old publishers, remote workloads or restarted
+containers are fenced. The stock daemon still requires history that rules
+out earlier enrollment and redemption. For a qualified interruption, a final
+transaction rechecks the original state and time, forfeits active rewards,
+reconciles expiry, records the new suspend-aware baseline and commits a new
+`RUNNING` marker. The new authority is usable only after evidence settlement.
+Old boot elapsed readings and deadlines retain their original origin.
+
+This provider assumes a trusted local kernel, system journal, installed
+timesyncd service and time source. Timesyncd uses SNTP. Its journal records
+do not authenticate an upstream server or protect against a compromised
+host or time network. A provider without the expected boot-scoped journal
+record, or a service without read access to it, leaves the daemon waiting.
+Later native acceptance must verify synchronization and workload proof across
+an actual reboot. Backup restoration and supervisor deployment are separate
+work.
 
 ### Shutdown and trusted recovery
 

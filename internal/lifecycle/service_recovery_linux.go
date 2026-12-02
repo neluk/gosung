@@ -51,9 +51,12 @@ func OpenServiceWithRecovery(ctx context.Context, path string, p policy.Policy, 
 // recoverInterruption runs with startup's intent armed and before publication.
 // If the predecessor cannot qualify, the caller retains the legacy unsafe
 // restart path. A checked failure during recovery propagates as a fault.
-func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, verifier InterruptionVerifier) (bool, error) {
+func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, verifier InterruptionVerifier,
+	boot *bootRecovery,
+) (bool, error) {
 	record := s.evidence.current
-	if record.BlockedBy.Sequence != 0 || record.Quiescing || record.Primary == "" || record.AuthorityEpoch == "" ||
+	if record.BlockedBy.Sequence != 0 || record.Quiescing || record.Primary == "" ||
+		(record.AuthorityEpoch == "" && marker.state != safetyClean) ||
 		record.Checkpoint != checkpointOf(marker) {
 		return false, nil
 	}
@@ -80,6 +83,21 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 		if err := verifyServiceGrants(tx, s.store.policy, nil); err != nil {
 			return nil, err
 		}
+		if boot != nil {
+			if _, pending := s.store.sqlite.guard.pendingStatus(); pending {
+				return ErrClockFault, nil
+			}
+			oldClock, _, err := loadClockState(tx)
+			if err != nil {
+				return nil, err
+			}
+			if oldClock.kind == "fault" {
+				return ErrClockFault, nil
+			}
+			if !oldClock.healthy() || oldClock.baseline.BootID != marker.boot {
+				return ErrClockObservation, nil
+			}
+		}
 		err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM resource_registry)
 			OR EXISTS (SELECT 1 FROM admin_events WHERE kind = 'enrolled')
 			OR EXISTS (SELECT 1 FROM grants WHERE grant_state = 'redeemed')
@@ -89,11 +107,22 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 	if err != nil {
 		return false, err
 	}
-	if verifier == nil && mayHaveWorkload {
+	if mayHaveWorkload && (verifier == nil || record.AuthorityEpoch == "") {
 		return false, nil
 	}
-	if err := s.store.CheckClock(); err != nil {
-		return false, err
+	var bootCheck bootClockCheck
+	if boot == nil {
+		if err := s.store.CheckClock(); err != nil {
+			return false, err
+		}
+	} else {
+		if boot.reference == nil {
+			return false, errBootTimePending
+		}
+		bootCheck = boot.check(s.store.policy, marker.boot)
+		if err := s.store.sqlite.withClockTransition(false, bootCheck, nil, nil); err != nil {
+			return false, err
+		}
 	}
 	// The preliminary clock check may durably advance its high-water mark.
 	// Recheck this exact primary version inside the final transaction, after
@@ -102,7 +131,7 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 	if err != nil {
 		return false, err
 	}
-	if verifier != nil {
+	if verifier != nil && record.AuthorityEpoch != "" {
 		proofCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if err := proofCtx.Err(); err != nil {
@@ -117,10 +146,14 @@ func (s *Service) recoverInterruption(ctx context.Context, marker safetyMarker, 
 			return false, errors.Join(ErrQuiescence, err)
 		}
 	}
-	// A recovered event with a RUNNING predecessor identifies automatic
-	// interruption recovery. Trusted administrator recovery first transitions
-	// an interrupted RUNNING marker to FAULTED and has a different predecessor.
-	return true, s.activate(marker, safetyRecovered, marker.boot, nil)
+	// A recovered event with a verified RUNNING or CLEAN predecessor
+	// identifies automatic interruption recovery. Trusted recovery first
+	// transitions these markers to FAULTED.
+	targetBoot := marker.boot
+	if boot != nil {
+		targetBoot = boot.target
+	}
+	return true, s.activateClock(marker, safetyRecovered, targetBoot, nil, bootCheck)
 }
 
 // primaryReceipt correlates the evidence with the committed SQLite version

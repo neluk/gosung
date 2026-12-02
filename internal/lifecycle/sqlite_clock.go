@@ -162,6 +162,7 @@ func (s *DurableStore) RecoverClock() error {
 }
 
 type clockWork func(*sql.Tx, clockView) (decision, failure error)
+type bootClockCheck func(clockState, clock.Observation) (faultReason, error)
 
 func (s *sqliteStore) withClock(recoverClock bool, work clockWork) error {
 	return s.withClockPrepared(recoverClock, nil, work)
@@ -170,6 +171,10 @@ func (s *sqliteStore) withClock(recoverClock bool, work clockWork) error {
 // prepare runs inside the immediate transaction before either clock validation
 // or a trusted baseline transition. Work shares that transaction and sample.
 func (s *sqliteStore) withClockPrepared(recoverClock bool, prepare func(*sql.Tx) error, work clockWork) error {
+	return s.withClockTransition(recoverClock, nil, prepare, work)
+}
+
+func (s *sqliteStore) withClockTransition(recoverClock bool, bootCheck bootClockCheck, prepare func(*sql.Tx) error, work clockWork) error {
 	guardHeld := false
 	defer func() {
 		if guardHeld {
@@ -227,6 +232,51 @@ func (s *sqliteStore) withClockPrepared(recoverClock bool, prepare func(*sql.Tx)
 
 		sample, sampleErr := s.clock.Observe()
 		sample.Wall = sample.Wall.UTC()
+		if bootCheck != nil {
+			var reason faultReason
+			var decision error
+			switch {
+			case sampleErr != nil:
+				reason = faultSource
+			case sample.Validate() != nil:
+				reason = faultSample
+			default:
+				reason, decision = bootCheck(state, sample)
+			}
+			if reason != "" {
+				fault := &clockFault{reason: reason}
+				if sample.Validate() == nil {
+					fault.sample = &sample
+				}
+				s.guard.pending = fault
+				return lockDown()
+			}
+			if decision != nil || work == nil {
+				return decision, nil
+			}
+			// Keep the prior trusted high water across a tolerated rollback.
+			// The new elapsed origin, reward reconciliation and marker all
+			// commit in the same transaction.
+			wallHigh := sample.Wall
+			if state.wallHigh.After(wallHigh) {
+				wallHigh = state.wallHigh
+			}
+			decision, failure := work(tx, clockView{Observation: sample, baseline: sample, wallHigh: wallHigh})
+			if failure != nil {
+				return nil, failure
+			}
+			if decision != nil {
+				// A new epoch cannot commit without successful reconciliation.
+				return nil, decision
+			}
+			if err := saveClockTransition(tx, "recovered", "", &sample, sample); err != nil {
+				return nil, err
+			}
+			if wallHigh.After(sample.Wall) {
+				return nil, updateClockHighWater(tx, clock.Observation{}, sample, wallHigh)
+			}
+			return nil, nil
+		}
 		if !state.healthy() {
 			if sampleErr != nil || sample.Validate() != nil ||
 				(state.last.BootID == sample.BootID && !orderedObservations(state.last, sample)) {

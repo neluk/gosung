@@ -200,22 +200,58 @@ func (s *Service) start() error {
 }
 
 func (s *Service) startWithRecovery(ctx context.Context, verifier InterruptionVerifier) error {
+	return s.startRecoveryAttempt(ctx, verifier, nil)
+}
+
+func (s *Service) startRecoveryAttempt(ctx context.Context, verifier InterruptionVerifier, boot *bootRecovery) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.shuttingDown || s.State() != ServiceLocked {
 		return ErrServiceLocked
 	}
-	err := s.protect("startup", func() error { return s.startLocked(ctx, verifier) })
+	err := s.protect("startup", func() error { return s.startLocked(ctx, verifier, boot) })
 	if err == nil {
 		return s.ready()
 	}
 	return err
 }
 
-func (s *Service) startLocked(ctx context.Context, verifier InterruptionVerifier) error {
+func (s *Service) startLocked(ctx context.Context, verifier InterruptionVerifier, boot *bootRecovery) error {
 	marker, err := s.safetyMarker()
 	if err != nil {
 		return err
+	}
+	if boot != nil && marker.boot != "" {
+		current, err := boot.sync.BootID()
+		switch {
+		case err != nil && s.evidence.current.BlockedBy.Sequence != 0:
+			// Existing ambiguity already bars automatic recovery. An
+			// unavailable probe cannot turn trusted clearance into a wait.
+			if err := s.recordFault(safetyUnsafeRestart); err != nil {
+				return err
+			}
+			return ErrServiceLocked
+		case errors.Is(err, clock.ErrInvalidBootID) || err == nil && !clock.ValidBootID(current):
+			return errors.Join(ErrClockObservation, s.evidence.fault("clock:"+string(faultBoot)))
+		case err != nil:
+			return errBootTimePending
+		}
+		if boot.target != "" && boot.target != current {
+			return errors.Join(ErrClockObservation, s.evidence.fault("clock:"+string(faultBoot)))
+		}
+		if current != marker.boot {
+			boot.target = current
+			recovered, err := s.recoverInterruption(ctx, marker, verifier, boot)
+			if recovered || err != nil {
+				return err
+			}
+			// Boot change alone is not a clock fault. The old authority
+			// could not be established with this evidence or verifier.
+			if err := s.recordFault(safetyUnsafeRestart); err != nil {
+				return err
+			}
+			return ErrServiceLocked
+		}
 	}
 	if marker.state == safetyClean {
 		if s.evidence.current.BlockedBy.Sequence != 0 || s.evidence.checkpoint == (evidenceCheckpoint{}) {
@@ -238,7 +274,7 @@ func (s *Service) startLocked(ctx context.Context, verifier InterruptionVerifier
 		return s.activate(pending, safetyStarted, marker.boot, nil)
 	}
 	if marker.state == safetyRunning {
-		recovered, err := s.recoverInterruption(ctx, marker, verifier)
+		recovered, err := s.recoverInterruption(ctx, marker, verifier, nil)
 		if recovered || err != nil {
 			return err
 		}
@@ -346,7 +382,11 @@ func (s *Service) recoverLocked(actor *uint32, requested safetyEvent) error {
 }
 
 func (s *Service) activate(marker safetyMarker, event safetyEvent, boot string, actor *uint32) error {
-	running, err := s.clockTransition(marker, event, boot, actor)
+	return s.activateClock(marker, event, boot, actor, nil)
+}
+
+func (s *Service) activateClock(marker safetyMarker, event safetyEvent, boot string, actor *uint32, bootCheck bootClockCheck) error {
+	running, err := s.clockTransition(marker, event, boot, actor, bootCheck)
 	if err != nil {
 		return err
 	}
@@ -368,13 +408,15 @@ func (s *Service) ready() error {
 	return nil
 }
 
-func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot string, actor *uint32) (safetyMarker, error) {
+func (s *Service) clockTransition(marker safetyMarker, event safetyEvent, boot string, actor *uint32,
+	bootCheck bootClockCheck,
+) (safetyMarker, error) {
 	var next safetyMarker
-	// A recovery with a boot constraint is an interrupted RUNNING epoch.
-	// It must validate the existing clock and cannot replace its baseline.
+	// Automatic recovery has a boot constraint. Only the independent
+	// cross-boot check may replace a healthy baseline during that recovery.
 	recoverClock := event == safetyInitialized || event == safetyRecovered && boot == ""
 	interruption := event == safetyRecovered && boot != ""
-	err := s.store.sqlite.withClockPrepared(recoverClock, func(tx *sql.Tx) error {
+	err := s.store.sqlite.withClockTransition(recoverClock, bootCheck, func(tx *sql.Tx) error {
 		current, err := loadSafety(tx)
 		if err != nil {
 			return err
@@ -487,7 +529,7 @@ func protectOperation[T any](s *Service, operation string, work func() (T, error
 		return zero, s.lockAfterFailure(err, safetyStorageFailure)
 	case errors.Is(err, ErrQuiescence):
 		return zero, s.lockAfterFailure(err, safetyQuiescenceFailed)
-	case err == nil, err == ErrServiceLocked, errors.Is(err, ErrDenied), errors.Is(err, ErrInvalidInput),
+	case err == nil, err == ErrServiceLocked, err == errBootTimePending, errors.Is(err, ErrDenied), errors.Is(err, ErrInvalidInput),
 		errors.Is(err, ErrAdapterDenied), errors.Is(err, ErrResourceConflict), errors.Is(err, policy.ErrCutoffReached):
 		// These outcomes carry no additional fault.
 	default:
@@ -500,7 +542,15 @@ func protectOperation[T any](s *Service, operation string, work func() (T, error
 	if receiptErr != nil {
 		return zero, s.lockAfterFailure(receiptErr, safetyStorageFailure)
 	}
-	s.evidence.primary = primary
+	if err == errBootTimePending {
+		// Waiting is safe to repeat only when it leaves the authoritative
+		// primary version unchanged. Never turn a stale receipt into proof.
+		if s.evidence.primary != "" && primary != s.evidence.primary {
+			return zero, s.lockAfterFailure(errors.Join(ErrStorage, errSecurityEvidence), safetyStorageFailure)
+		}
+	} else {
+		s.evidence.primary = primary
+	}
 	if err := s.evidence.settle(operation == "recover" && err == nil); err != nil {
 		// The operation may already have committed. Never release its
 		// result or retry it as a fresh operation.
@@ -634,10 +684,9 @@ func (s *Service) Shutdown(ctx context.Context, quiescer AuthorizationQuiescer) 
 			return errors.Join(ErrQuiescence, err)
 		}
 		marker := s.store.sqlite.running
-		clean, err := s.clockTransition(marker, safetyShutdown, marker.boot, nil)
+		clean, err := s.clockTransition(marker, safetyShutdown, marker.boot, nil, nil)
 		if err == nil {
 			s.evidence.checkpoint = checkpointOf(clean)
-			s.evidence.authorityEpoch = ""
 			s.evidence.quiescing = false
 		}
 		return err
