@@ -68,6 +68,20 @@ func TestFixedManagerGraph(t *testing.T) {
 			}
 			check(t, stem+".socket", map[string]string{"Accept": accept, "SocketMode": "0600", "SocketUser": "271820107", "ListenSequentialPacket": "/run/gosung-phase2b2c3/" + stem + ".sock"})
 		}
-		check(t, prefix+"kill-"+role.name+"@.service", map[string]string{"User": "271820108", "Group": "271820108", "ExecStart": "/var/lib/gosung-phase2b2c3/bin/gosung-inert-role kill-" + role.name, "StandardInput": "socket", "Before": unit, "Type": "oneshot", "RefuseManualStart": "yes", "AppArmorProfile": "gosung2b2c3-kill-" + role.name, "CapabilityBoundingSet": "", "AmbientCapabilities": "", "StandardOutput": "file:/sys/fs/cgroup/system.slice/" + slice + "/" + unit + "/cgroup.kill"})
+		socket := prefix + "kill-" + role.name + ".socket"
+		handler := prefix + "kill-" + role.name + "@.service"
+		check(t, socket, map[string]string{"MaxConnections": "1", "RemoveOnStop": "yes"})
+		check(t, handler, map[string]string{"User": "271820108", "Group": "271820108", "ExecStart": "/var/lib/gosung-phase2b2c3/bin/gosung-inert-role kill-" + role.name, "StandardInput": "socket", "Before": unit, "Type": "oneshot", "RefuseManualStart": "yes", "AppArmorProfile": "gosung2b2c3-kill-" + role.name, "CapabilityBoundingSet": "", "AmbientCapabilities": "", "StandardOutput": "file:/sys/fs/cgroup/system.slice/" + slice + "/" + unit + "/cgroup.kill"})
+		for _, name := range []string{socket, handler} {
+			got := properties(t, name)
+			for _, dependency := range []string{"After", "BindsTo", "Conflicts", "OnFailure", "OnSuccess", "PartOf", "Requisite", "Requires", "Wants"} {
+				if value, ok := got[dependency]; ok {
+					t.Errorf("%s adds an unexpected explicit dependency %s=%q", name, dependency, value)
+				}
+			}
+		}
+		if service, ok := properties(t, socket)["Service"]; ok {
+			t.Errorf("%s overrides its matching actuator template with %q", socket, service)
+		}
 	}
 }
