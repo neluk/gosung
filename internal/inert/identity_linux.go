@@ -56,7 +56,7 @@ func RuntimeStatus(uid, gid uint32) (string, error) {
 
 func verifyStatus(status string, uid, gid uint32) (string, error) {
 	expected := map[string]string{
-		"Uid": ids(uid), "Gid": ids(gid), "Groups": "", "NoNewPrivs": "1",
+		"Uid": ids(uid), "Gid": ids(gid), "Groups": "", "NoNewPrivs": "1", "Seccomp": "2",
 		"CapEff": "0000000000000000", "CapPrm": "0000000000000000",
 		"CapInh": "0000000000000000", "CapAmb": "0000000000000000", "CapBnd": "0000000000000000",
 	}

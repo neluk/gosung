@@ -176,17 +176,39 @@ type ExpectedTransfer struct {
 // Receiver spends its challenge on the first attempted delivery, including
 // malformed input. A retry requires a new challenge and a new trusted binding.
 type Receiver struct {
-	mu       sync.Mutex
-	spent    bool
-	expected ExpectedTransfer
+	mu                       sync.Mutex
+	spent                    bool
+	expected                 ExpectedTransfer
+	peerLaunch, targetLaunch *VerifiedLaunch
 }
 
 func NewReceiver(expected ExpectedTransfer) *Receiver {
 	return &Receiver{expected: expected}
 }
 
+// NewLaunchReceiver requires the independently verified main-process receipt
+// for each process used by this transfer. No proc-exe fallback is allowed.
+func NewLaunchReceiver(e ExpectedTransfer, peer, target *VerifiedLaunch) (*Receiver, error) {
+	if peer == nil || peer.run != e.Message.Run || peer.process != e.Peer ||
+		(e.Message.Kind == ProcessHandle && (target == nil || target.run != e.Message.Run || target.process != e.Process)) {
+		return nil, ErrUnverified
+	}
+	return &Receiver{expected: e, peerLaunch: peer, targetLaunch: target}, nil
+}
+
+func observeWithLaunch(f *os.File, proof *VerifiedLaunch) (Process, error) {
+	if proof != nil {
+		return proof.observe(f)
+	}
+	return ObserveProcess(f) // legacy C.2 fixture callers
+}
+
 func (r *Receiver) Receive(conn *net.UnixConn) (*os.File, error) {
 	defer conn.Close() // Discard all queued rights, including a duplicate delivery.
+	return r.receive(conn)
+}
+
+func (r *Receiver) receive(conn *net.UnixConn) (*os.File, error) {
 	r.mu.Lock()
 	if r.spent {
 		r.mu.Unlock()
@@ -204,25 +226,41 @@ func (r *Receiver) Receive(conn *net.UnixConn) (*os.File, error) {
 		return nil, err
 	}
 	defer peer.Close()
-	got, err := ObserveProcess(peer)
+	got, err := observeWithLaunch(peer, r.peerLaunch)
 	if err != nil || got != e.Peer || creds.Uid != e.PeerUID || creds.Gid != e.PeerGID {
 		return nil, ErrUnverified
 	}
-	message, f, err := receiveOne(conn)
+	var sender *syscall.Ucred
+	if r.peerLaunch != nil {
+		sender = creds
+	}
+	message, files, err := receiveFilesFrom(conn, 1, sender)
 	if err != nil {
 		return nil, err
 	}
+	f := files[0]
 	want, err := json.Marshal(e.Message)
-	if err != nil || !bytes.Equal(message, want) || e.validate(f) != nil {
+	if err != nil || !bytes.Equal(message, want) || r.validate(f) != nil {
 		f.Close()
 		return nil, ErrUnverified
 	}
-	got, err = ObserveProcess(peer)
+	got, err = observeWithLaunch(peer, r.peerLaunch)
 	if err != nil || got != e.Peer {
 		f.Close()
 		return nil, ErrUnverified
 	}
 	return f, nil
+}
+
+func (r *Receiver) validate(f *os.File) error {
+	if r.targetLaunch != nil && r.expected.Message.Kind == ProcessHandle {
+		p, err := r.targetLaunch.observe(f)
+		if err != nil || p != r.expected.Process {
+			return ErrUnverified
+		}
+		return nil
+	}
+	return r.expected.validate(f)
 }
 
 func (e ExpectedTransfer) validate(f *os.File) error {
@@ -294,13 +332,37 @@ func sendDescriptor(conn *net.UnixConn, message Transfer, f *os.File) error {
 }
 
 func receiveOne(conn *net.UnixConn) ([]byte, *os.File, error) {
+	body, files, err := receiveFiles(conn, 1)
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, files[0], nil
+}
+
+func receiveFiles(conn *net.UnixConn, count int) ([]byte, []*os.File, error) {
+	return receiveFilesFrom(conn, count, nil)
+}
+func receiveFilesFrom(conn *net.UnixConn, count int, want *syscall.Ucred) ([]byte, []*os.File, error) {
 	body := make([]byte, 1024)
-	control := make([]byte, syscall.CmsgSpace(4*8))
+	control := make([]byte, syscall.CmsgSpace(4*8)+syscall.CmsgSpace(syscall.SizeofUcred))
 	n, size, flags, _, err := conn.ReadMsgUnix(body, control)
 	messages, parseErr := syscall.ParseSocketControlMessage(control[:size])
 	var fds []int
 	unsupported := false
+	seenCred := false
+	wantMessages := 1
+	if want != nil {
+		wantMessages++
+	}
 	for _, message := range messages {
+		if message.Header.Level == syscall.SOL_SOCKET && message.Header.Type == syscall.SCM_CREDENTIALS {
+			creds, e := syscall.ParseUnixCredentials(&message)
+			if seenCred || want == nil || e != nil || *creds != *want {
+				unsupported = true
+			}
+			seenCred = true
+			continue
+		}
 		rights, err := syscall.ParseUnixRights(&message)
 		if err != nil {
 			unsupported = true
@@ -308,7 +370,7 @@ func receiveOne(conn *net.UnixConn) ([]byte, *os.File, error) {
 		}
 		fds = append(fds, rights...)
 	}
-	if err != nil || parseErr != nil || unsupported || len(fds) != 1 || len(messages) != 1 ||
+	if err != nil || parseErr != nil || unsupported || len(fds) != count || len(messages) != wantMessages || (want != nil && !seenCred) ||
 		flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || n == 0 {
 		for _, fd := range fds {
 			_ = syscall.Close(fd)
@@ -316,11 +378,18 @@ func receiveOne(conn *net.UnixConn) ([]byte, *os.File, error) {
 		return nil, nil, ErrUnverified
 	}
 	// Go's Linux ReadMsgUnix uses MSG_CMSG_CLOEXEC at recvmsg time.
-	fd := fds[0]
-	fdflags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
-	if errno != 0 || fdflags&syscall.FD_CLOEXEC == 0 {
-		_ = syscall.Close(fd)
-		return nil, nil, ErrUnverified
+	for _, fd := range fds {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+		if errno != 0 || flags&syscall.FD_CLOEXEC == 0 {
+			for _, f := range fds {
+				_ = syscall.Close(f)
+			}
+			return nil, nil, ErrUnverified
+		}
 	}
-	return body[:n], os.NewFile(uintptr(fd), "inert-transfer"), nil
+	var files []*os.File
+	for _, fd := range fds {
+		files = append(files, os.NewFile(uintptr(fd), "inert-transfer"))
+	}
+	return body[:n], files, nil
 }

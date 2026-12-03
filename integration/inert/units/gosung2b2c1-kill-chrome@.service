@@ -1,0 +1,40 @@
+[Unit]
+Description=Gosung inert gosung2b2c1-kill-chrome actuator
+ConditionPathExists=/var/lib/gosung-phase2b2c3/state/native-approval
+ConditionPathIsMountPoint=/var/lib/gosung-phase2b2c3/bin
+
+AssertSecurity=apparmor
+RequiresMountsFor=/var/lib/gosung-phase2b2c3/bin
+Before=gosung2b2c1-chrome.service
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+Slice=system-gosung2b2c1.slice
+User=271820108
+Group=271820108
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+StandardInput=socket
+StandardOutput=file:/sys/fs/cgroup/system.slice/system-gosung2b2c1.slice/gosung2b2c1-chrome.service/cgroup.kill
+StandardError=journal
+ExecStart=/var/lib/gosung-phase2b2c3/bin/gosung-inert-role kill-chrome
+AppArmorProfile=gosung2b2c3-kill-chrome
+TimeoutStartSec=4s
+TimeoutStopSec=1s
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=~@mount
+InaccessiblePaths=-/run/systemd/private -/run/dbus -/run/docker.sock -/run/containerd
+BindReadOnlyPaths=/run/dbus/system_bus_socket:/run/gosung-phase2b2c3/manager-ro.sock
+NoExecPaths=/
+ExecPaths=/var/lib/gosung-phase2b2c3/bin/gosung-inert-role
+SupplementaryGroups=

@@ -1,0 +1,18 @@
+<!-- Bind the policy to the dedicated numerical UID. The default deny also matches unique destination names. -->
+<busconfig>
+  <policy user="@UID@">
+    <deny own="*"/>
+    <deny send_destination="*"/>
+    <deny receive_sender="*"/>
+    <allow send_type="method_call" send_destination="org.freedesktop.DBus" send_path="/org/freedesktop/DBus" send_interface="org.freedesktop.DBus" send_member="Hello" max_fds="0"/>
+    <allow send_type="method_call" send_destination="org.freedesktop.DBus" send_path="/org/freedesktop/DBus" send_interface="org.freedesktop.DBus" send_member="GetNameOwner" max_fds="0"/>
+    <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Manager" send_member="GetUnitByPIDFD" send_path="/org/freedesktop/systemd1" min_fds="1" max_fds="1"/>
+    <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.DBus.Properties" send_member="Get" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dsupervisor_2eservice" max_fds="0"/>
+    <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.DBus.Properties" send_member="Get" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dwatchdog_2eservice" max_fds="0"/>
+    <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.DBus.Properties" send_member="Get" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dchrome_2eservice" max_fds="0"/>
+    <allow receive_type="method_return" receive_requested_reply="true" receive_sender="org.freedesktop.DBus" max_fds="0"/>
+    <allow receive_type="method_return" receive_requested_reply="true" receive_sender="org.freedesktop.systemd1" max_fds="0"/>
+    <allow receive_type="error" receive_requested_reply="true" receive_sender="org.freedesktop.DBus" max_fds="0"/>
+    <allow receive_type="error" receive_requested_reply="true" receive_sender="org.freedesktop.systemd1" max_fds="0"/>
+  </policy>
+</busconfig>

@@ -35,7 +35,7 @@ func testRun(t *testing.T) Run {
 func TestRuntimeStatus(t *testing.T) {
 	uid, gid := uint32(os.Geteuid()), uint32(os.Getegid())
 	const zero = "0000000000000000"
-	status := fmt.Sprintf("Uid:\t%s\nGid:\t%s\nGroups:\nNoNewPrivs:\t1\n", ids(uid), ids(gid))
+	status := fmt.Sprintf("Uid:\t%s\nGid:\t%s\nGroups:\nNoNewPrivs:\t1\nSeccomp:\t2\n", ids(uid), ids(gid))
 	for _, name := range []string{"CapEff", "CapPrm", "CapInh", "CapAmb", "CapBnd"} {
 		status += name + ":\t" + zero + "\n"
 	}
@@ -43,7 +43,7 @@ func TestRuntimeStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, change := range []struct{ before, after string }{
-		{"Groups:\n", "Groups: 65534\n"}, {"CapBnd:\t" + zero, "CapBnd: 0000000000000140"},
+		{"Seccomp:\t2", "Seccomp: 0"}, {"Groups:\n", "Groups: 65534\n"}, {"CapBnd:\t" + zero, "CapBnd: 0000000000000140"},
 		{"NoNewPrivs:\t1", "NoNewPrivs: 0"}, {"CapAmb:\t" + zero, "CapAmb: 0000000000000040"},
 		{"Uid:\t" + ids(uid), "Uid: 1000 1000 0 1000"}, {"CapInh:", "missing:"},
 	} {
@@ -133,7 +133,12 @@ func TestRoleProcess(t *testing.T) {
 		}
 	}
 	switch role {
-	case "holder":
+	case "holder", "nondumpable":
+		if role == "nondumpable" {
+			if _, _, err := syscall.RawSyscall6(syscall.SYS_PRCTL, syscall.PR_SET_DUMPABLE, 0, 0, 0, 0, 0); err != 0 {
+				t.Fatal(err)
+			}
+		}
 		control := os.NewFile(3, "inert-lifetime")
 		fmt.Println("ready")
 		_, _ = io.Copy(io.Discard, control)
@@ -499,5 +504,54 @@ func TestPublisherWitnessRequiresWriterClosure(t *testing.T) {
 	writer.Close()
 	if !p.closed() {
 		t.Fatal("terminal publisher not observed")
+	}
+}
+
+// Even a same-UID parent holding the original pidfd cannot obtain C.2's
+// executable identity once the gate applies the required dumpability policy.
+func TestNondumpableGateProvenance(t *testing.T) {
+	reader, writer := pipe(t)
+	defer writer.Close()
+	gate, log := spawn(t, "nondumpable", nil, reader)
+	reader.Close()
+	ready(t, log)
+	if _, err := livePID(gate.pidfd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ObserveProcess(gate.pidfd); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("expected protected proc exe access denial, got %v", err)
+	}
+}
+
+func TestManagerLeafRequiresPID1Actuator(t *testing.T) {
+	run := testRun(t)
+	scope := Cgroup{run: run, managerOwned: true}
+	if err := scope.Terminate(context.Background(), run); !errors.Is(err, ErrUnverified) {
+		t.Fatal("manager-owned leaf admitted direct termination")
+	}
+	if _, err := OpenManagerCgroup(Identity{Inode: 1}, Identity{Inode: 1}, run, false); !errors.Is(err, ErrUnverified) {
+		t.Fatal("slice accepted as a role leaf")
+	}
+}
+
+func TestEscrowRequiresLockedDescription(t *testing.T) {
+	dir := t.TempDir()
+	f := file(t, dir)
+	if err := VerifyProfileLock(f); !errors.Is(err, ErrUnverified) {
+		t.Fatal("unlocked OFD accepted")
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	copy, err := dup(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer copy.Close()
+	if err := VerifyProfileLock(copy); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyProfileLock(file(t, dir)); !errors.Is(err, ErrUnverified) {
+		t.Fatal("new open mistaken for escrow")
 	}
 }

@@ -18,10 +18,20 @@ type PublisherWitness struct {
 }
 
 func ObservePublisher(run Run, handle *os.File, expected Process, reader *os.File, pipe Identity) (*PublisherWitness, error) {
+	return observePublisher(run, handle, expected, reader, pipe, nil)
+}
+
+func ObserveVerifiedPublisher(run Run, expected Process, proof *VerifiedLaunch, reader *os.File, pipe Identity) (*PublisherWitness, error) {
+	if proof == nil || proof.process != expected || proof.run != run || proof.process.Cgroup != gateRoles[0].group() {
+		return nil, ErrUnverified
+	}
+	return observePublisher(run, proof.objects.pid, proof.process, reader, pipe, proof)
+}
+func observePublisher(run Run, handle *os.File, expected Process, reader *os.File, pipe Identity, proof *VerifiedLaunch) (*PublisherWitness, error) {
 	if !run.valid() || reader == nil {
 		return nil, ErrUnverified
 	}
-	p, err := ObserveProcess(handle)
+	p, err := observeWithLaunch(handle, proof)
 	if err != nil || p != expected {
 		return nil, ErrUnverified
 	}

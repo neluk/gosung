@@ -1,0 +1,45 @@
+[Unit]
+Description=Gosung inert supervisor
+ConditionPathExists=/var/lib/gosung-phase2b2c3/state/native-approval
+ConditionPathIsMountPoint=/var/lib/gosung-phase2b2c3/bin
+
+AssertSecurity=apparmor
+RequiresMountsFor=/var/lib/gosung-phase2b2c3/bin
+
+[Service]
+Slice=system-gosung2b2c1.slice
+User=271820107
+Group=271820106
+SupplementaryGroups=
+ExecStart=/var/lib/gosung-phase2b2c3/bin/init-supervisor
+CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP
+AmbientCapabilities=CAP_SETGID CAP_SETPCAP
+NoNewPrivileges=yes
+AppArmorProfile=gosung2b2c3-supervisor
+BindReadOnlyPaths=/run/dbus/system_bus_socket:/run/gosung-phase2b2c3/manager-ro.sock
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+Delegate=no
+RestrictNamespaces=yes
+InaccessiblePaths=-/run/systemd/private -/run/dbus -/run/docker.sock -/run/containerd
+NoExecPaths=/
+ExecPaths=/var/lib/gosung-phase2b2c3/bin/init-supervisor /var/lib/gosung-phase2b2c3/bin/gosung-inert-role
+KillMode=control-group
+KillSignal=SIGKILL
+FinalKillSignal=SIGKILL
+SendSIGKILL=yes
+TimeoutStopSec=1s
+Type=notify
+NotifyAccess=main
+WatchdogSec=1s
+WatchdogSignal=SIGKILL
+Restart=on-failure
+RestartSec=1s
+FileDescriptorStoreMax=1
+FileDescriptorStorePreserve=yes

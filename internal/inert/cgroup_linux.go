@@ -15,10 +15,11 @@ import (
 const cgroupV2 = 0x63677270
 
 type Cgroup struct {
-	dir      *os.File
-	pin      Identity
-	run      Run
-	watchdog bool
+	dir          *os.File
+	pin          Identity
+	run          Run
+	watchdog     bool
+	managerOwned bool
 }
 
 // OpenRunCgroup opens an existing run leaf relative to an independently
@@ -37,6 +38,39 @@ func OpenRunCgroup(parent *os.File, parentPin, leafPin Identity, run Run, watchd
 	}
 	scope.watchdog = watchdog
 	return scope, nil
+}
+
+// OpenManagerCgroup takes the independently recorded identities of the slice
+// and invocation's leaf. Walk from the kernel mount; a matching basename in
+// another slice cannot authorize a stop or provide quiescence evidence.
+func OpenManagerCgroup(slicePin, leafPin Identity, run Run, watchdog bool) (*Cgroup, error) {
+	if !run.valid() || slicePin == leafPin {
+		return nil, ErrUnverified
+	}
+	mount, err := os.Open("/sys/fs/cgroup")
+	if err != nil {
+		return nil, err
+	}
+	defer mount.Close()
+	slice, err := openAt(mount, "system.slice/system-gosung2b2c1.slice", syscall.O_RDONLY|syscall.O_DIRECTORY, true)
+	if err != nil {
+		return nil, err
+	}
+	defer slice.Close()
+	if err := verifyCgroup(slice, slicePin); err != nil {
+		return nil, err
+	}
+	name := "gosung2b2c1-chrome.service"
+	if watchdog {
+		name = "gosung2b2c1-watchdog.service"
+	}
+	group, err := openCgroup(slice, name, leafPin, run)
+	if err != nil {
+		return nil, err
+	}
+	group.watchdog = watchdog
+	group.managerOwned = true
+	return group, nil
 }
 
 func openCgroup(parent *os.File, name string, pin Identity, run Run) (*Cgroup, error) {
@@ -121,7 +155,7 @@ func population(data []byte) (bool, error) {
 // Terminate is called only after admission is fenced for the exact run. A
 // different invocation cannot inherit the scope or a pending kill operation.
 func (g *Cgroup) Terminate(ctx context.Context, fenced Run) error {
-	if fenced != g.run {
+	if g.managerOwned || fenced != g.run {
 		return ErrUnverified
 	}
 	if err := ctx.Err(); err != nil {

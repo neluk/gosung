@@ -27,6 +27,11 @@ type WatchLimits struct {
 	Heartbeat    time.Duration
 }
 
+func validWatchLimits(limits WatchLimits) bool {
+	return limits.BootDeadline > 0 && !limits.WallDeadline.IsZero() &&
+		limits.Heartbeat > 0 && limits.Heartbeat <= time.Second
+}
+
 type StopReason string
 
 const (
@@ -70,8 +75,7 @@ func watch(ctx context.Context, run Run, limits WatchLimits, input io.ReadCloser
 		return WatchFailed
 	}
 	defer input.Close()
-	if !run.valid() || limits.BootDeadline <= 0 || limits.WallDeadline.IsZero() ||
-		limits.Heartbeat <= 0 || limits.Heartbeat > time.Second {
+	if !run.valid() || !validWatchLimits(limits) {
 		return WatchFailed
 	}
 	now, err := (clock.Native{}).Observe()

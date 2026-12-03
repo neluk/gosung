@@ -1,0 +1,44 @@
+[Unit]
+Description=Gosung inert chrome
+ConditionPathExists=/var/lib/gosung-phase2b2c3/state/native-approval
+ConditionPathIsMountPoint=/var/lib/gosung-phase2b2c3/bin
+BindsTo=gosung2b2c1-supervisor.service gosung2b2c1-watchdog.service
+After=gosung2b2c1-supervisor.service gosung2b2c1-watchdog.service
+
+AssertSecurity=apparmor
+RequiresMountsFor=/var/lib/gosung-phase2b2c3/bin
+
+[Service]
+Sockets=gosung2b2c1-chrome.socket
+Slice=system-gosung2b2c1.slice
+User=271820104
+Group=271820104
+SupplementaryGroups=
+ExecStart=/var/lib/gosung-phase2b2c3/bin/init-chrome
+CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP
+AmbientCapabilities=CAP_SETGID CAP_SETPCAP
+NoNewPrivileges=yes
+AppArmorProfile=gosung2b2c3-chrome
+BindReadOnlyPaths=/run/dbus/system_bus_socket:/run/gosung-phase2b2c3/manager-ro.sock
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gosung-phase2b2c3/profile/custody
+ProtectControlGroups=yes
+Delegate=no
+RestrictNamespaces=yes
+InaccessiblePaths=-/run/systemd/private -/run/dbus -/run/docker.sock -/run/containerd
+NoExecPaths=/
+ExecPaths=/var/lib/gosung-phase2b2c3/bin/init-chrome /var/lib/gosung-phase2b2c3/bin/gosung-inert-role
+KillMode=control-group
+KillSignal=SIGKILL
+FinalKillSignal=SIGKILL
+SendSIGKILL=yes
+TimeoutStopSec=1s
+Type=exec
+ExitType=main
+Restart=no

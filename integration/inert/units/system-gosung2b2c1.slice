@@ -1,0 +1,6 @@
+[Unit]
+Description=Gosung inert role slice
+ConditionPathExists=/var/lib/gosung-phase2b2c3/state/native-approval
+ConditionPathIsMountPoint=/var/lib/gosung-phase2b2c3/bin
+
+[Slice]

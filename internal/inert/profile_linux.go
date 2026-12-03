@@ -93,12 +93,23 @@ func dup(f *os.File) (*os.File, error) {
 // Attach provides the same locked OFD to a verified supervisor incarnation.
 // Only an exited incarnation may be replaced.
 func (p *Profile) Attach(run Run, supervisor *os.File, expected Process) (*os.File, error) {
+	return p.attach(run, supervisor, expected, nil)
+}
+
+func (p *Profile) AttachVerified(run Run, proof *VerifiedLaunch) (*os.File, error) {
+	if proof == nil || proof.run != run || proof.process.Cgroup != supervisorRole.group() {
+		return nil, ErrUnverified
+	}
+	return p.attach(run, proof.objects.pid, proof.process, proof)
+}
+
+func (p *Profile) attach(run Run, supervisor *os.File, expected Process, proof *VerifiedLaunch) (*os.File, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.dir == nil || p.run != run || !run.valid() {
 		return nil, ErrUnverified
 	}
-	actual, err := ObserveProcess(supervisor)
+	actual, err := observeWithLaunch(supervisor, proof)
 	if err != nil || actual != expected {
 		return nil, ErrUnverified
 	}
