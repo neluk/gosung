@@ -239,13 +239,17 @@ func (s fixtureScope) kill(ctx context.Context, leaf *Cgroup, descendant *os.Fil
 		if err != nil || slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.IsDir() }) {
 			return fmt.Errorf("%w: unexpected subgroup: %v", ErrUnverified, err)
 		}
-		// openat2 rejects O_PATH combined with O_NONBLOCK. Open the
-		// metadata handle directly and keep the writer on Cgroup.control.
-		control, err := openAt(leaf.dir, "cgroup.kill", oPath, true)
+		control, err := leaf.control("cgroup.kill", oPath)
 		if err != nil {
 			return fmt.Errorf("pin original cgroup.kill: %w", err)
 		}
 		defer control.Close()
+		if err := expectControlFlags(control, oPath); err != nil {
+			return err
+		}
+		if n, err := control.WriteString("1"); n != 0 || !errors.Is(err, syscall.EBADF) {
+			return fmt.Errorf("metadata descriptor write: n=%d err=%v, want EBADF", n, err)
+		}
 		id, err := fileIdentity(control)
 		if err != nil {
 			return err
@@ -255,10 +259,18 @@ func (s fixtureScope) kill(ctx context.Context, leaf *Cgroup, descendant *os.Fil
 			return err
 		}
 		defer writer.Close()
+		if err := expectControlFlags(writer, syscall.O_WRONLY|syscall.O_NONBLOCK); err != nil {
+			return err
+		}
 		var st syscall.Stat_t
 		if verifyCgroup(writer, id) != nil || syscall.Fstat(int(writer.Fd()), &st) != nil ||
 			st.Uid != uint32(os.Geteuid()) || st.Mode&0777 != 0200 {
 			return fmt.Errorf("%w: unexpected cgroup.kill control", ErrUnverified)
+		}
+		// The unprivileged fixture writer must remain ineligible for the
+		// fixed actuator, which requires PID 1's root-owned control.
+		if err := checkKillOutput(writer, control, id); !errors.Is(err, ErrUnverified) {
+			return fmt.Errorf("fixed actuator accepted unprivileged fixture writer: %v", err)
 		}
 		return fixtureAction(s.stamp, leaf.pin, observe, func() error {
 			if _, err := requireFixtureMember(descendant, s.stamp.Path+"/"+workloadLeaf); err != nil {
@@ -545,6 +557,7 @@ func TestDescendantCgroupFixture(t *testing.T) {
 	}
 	fixtureOK(t, validateWitnessSample(before, false))
 	fixtureOK(t, target.kill(ctx, leaf, descendant))
+	t.Log("production metadata O_PATH write returned EBADF; ordinary writer retained O_WRONLY|O_NONBLOCK")
 	t.Log("wrote exactly 1 to the original workload leaf cgroup.kill")
 	fixtureOK(t, fixtureJSON(witnessConn, "observe-terminal"))
 	var after witnessSample

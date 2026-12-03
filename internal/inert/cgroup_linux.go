@@ -103,7 +103,11 @@ func (g *Cgroup) control(name string, flags int) (*os.File, error) {
 	if !g.run.valid() || verifyCgroup(g.dir, g.pin) != nil {
 		return nil, ErrUnverified
 	}
-	f, err := openAt(g.dir, name, flags|syscall.O_NONBLOCK, true)
+	// openat2 rejects O_NONBLOCK on metadata-only O_PATH opens.
+	if flags&oPath == 0 {
+		flags |= syscall.O_NONBLOCK
+	}
+	f, err := openAt(g.dir, name, flags, true)
 	if err != nil {
 		return nil, err
 	}
