@@ -10,6 +10,7 @@
     <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.DBus.Properties" send_member="Get" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dsupervisor_2eservice" max_fds="0"/>
     <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.DBus.Properties" send_member="Get" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dwatchdog_2eservice" max_fds="0"/>
     <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.DBus.Properties" send_member="Get" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dchrome_2eservice" max_fds="0"/>
+    <!-- SUPERVISOR_RULES -->
     <allow receive_type="method_return" receive_requested_reply="true" receive_sender="org.freedesktop.DBus" max_fds="0"/>
     <allow receive_type="method_return" receive_requested_reply="true" receive_sender="org.freedesktop.systemd1" max_fds="0"/>
     <allow receive_type="error" receive_requested_reply="true" receive_sender="org.freedesktop.DBus" max_fds="0"/>

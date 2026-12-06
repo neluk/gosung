@@ -12,3 +12,5 @@
   /sys/fs/cgroup/system.slice/system-gosung2b2c1.slice/{,gosung2b2c1-{watchdog,chrome}.service/} r,
   /sys/fs/cgroup/system.slice/system-gosung2b2c1.slice/gosung2b2c1-{watchdog,chrome}.service/cgroup.events r,
   /var/lib/gosung-phase2b2c3/profile/worker/ rk,
+  dbus send bus=system path=/org/freedesktop/systemd1/unit/gosung2b2c1_2dsupervisor_2eservice
+       interface=org.freedesktop.systemd1.Service member=DumpFileDescriptorStore peer=(name=org.freedesktop.systemd1),

@@ -3,6 +3,7 @@
 package inert
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -57,25 +58,52 @@ func (r *Receiver) QueueProfileEscrow(role *net.UnixConn) (*os.File, error) {
 		return nil, err
 	}
 	defer manager.Close()
-	if err := manager.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
-		f.Close()
-		return nil, err
-	}
-	data := []byte("FDSTORE=1\nFDNAME=profile\nFDPOLL=0")
-	rights := syscall.UnixRights(int(f.Fd()))
-	n, m, err := manager.WriteMsgUnix(data, rights, nil)
-	if err != nil || n != len(data) || m != len(rights) {
-		f.Close()
-		if err != nil {
-			return nil, err
-		}
-		return nil, io.ErrShortWrite
-	}
-	if err := profileBarrier(manager); err != nil {
+	if err := queueProfileAndBarrier(manager, f); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
+}
+
+func queueProfileAndBarrier(manager *net.UnixConn, f *os.File) error {
+	if err := manager.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		return err
+	}
+	if err := sendNotifyFD(manager, "FDSTORE=1\nFDNAME=profile\nFDPOLL=0", f); err != nil {
+		return err
+	}
+	return profileBarrier(manager)
+}
+
+// net.UnixConn.WriteMsgUnix rejects connected SOCK_DGRAM sockets. Keep the
+// fixed connected endpoint and use its poller/deadline for SCM_RIGHTS.
+func sendNotifyFD(manager *net.UnixConn, message string, file *os.File) error {
+	raw, err := manager.SyscallConn()
+	if err != nil {
+		return err
+	}
+	rights := syscall.UnixRights(int(file.Fd()))
+	payload := []byte(message)
+	var n int
+	var sendErr error
+	err = raw.Write(func(fd uintptr) bool {
+		for {
+			n, sendErr = syscall.SendmsgN(int(fd), payload, rights, nil, syscall.MSG_NOSIGNAL|syscall.MSG_DONTWAIT)
+			if sendErr != syscall.EINTR {
+				return sendErr != syscall.EAGAIN
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if sendErr != nil {
+		return sendErr
+	}
+	if n != len(payload) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // The barrier orders processing of the preceding notification. Independent
@@ -90,12 +118,9 @@ func profileBarrier(manager *net.UnixConn) error {
 		writer.Close()
 		return err
 	}
-	data := []byte("BARRIER=1")
-	rights := syscall.UnixRights(int(writer.Fd()))
-	n, m, err := manager.WriteMsgUnix(data, rights, nil)
-	closeErr := writer.Close()
-	if err != nil || closeErr != nil || n != len(data) || m != len(rights) {
-		return ErrUnverified
+	sendErr := sendNotifyFD(manager, "BARRIER=1", writer)
+	if err := errors.Join(sendErr, writer.Close()); err != nil {
+		return err
 	}
 	var b [1]byte
 	if n, err := reader.Read(b[:]); n != 0 || err != io.EOF {

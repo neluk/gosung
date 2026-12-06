@@ -22,6 +22,12 @@ case $2 in
             fi | sed "s/@ROLE@/$role/g"
         fi
         ;;
-    dbus) sed "s/@UID@/$uid/g" manager-policy.conf.in ;;
+    dbus)
+        if [ "$role" = supervisor ]; then
+            sed -e '/<!-- SUPERVISOR_RULES -->/r supervisor.dbus.inc' -e "s/@UID@/$uid/g" manager-policy.conf.in
+        else
+            sed "s/@UID@/$uid/g" manager-policy.conf.in
+        fi
+        ;;
     *) exit 2 ;;
 esac

@@ -28,7 +28,7 @@ type managerIdentity struct {
 	MainPID          uint32
 }
 
-// D-Bus v1 little-endian subset for four read-only methods. Reject unknown
+// D-Bus v1 little-endian subset for fixed read-only queries. Reject unknown
 // encodings, excessive lengths and unrelated replies; one outstanding call.
 type busBytes []byte
 
@@ -60,7 +60,13 @@ func (r *busReader) take(n int) []byte {
 	r.pos += n
 	return v
 }
-func (r *busReader) align(n int) { r.take((n - r.pos%n) % n) }
+func (r *busReader) align(n int) {
+	for _, pad := range r.take((n - r.pos%n) % n) {
+		if pad != 0 {
+			r.bad = true
+		}
+	}
+}
 func (r *busReader) octet() byte {
 	b := r.take(1)
 	if b == nil {
@@ -119,6 +125,9 @@ func (b *queryBus) auth() error {
 	return err
 }
 func (b *queryBus) call(dest, path, iface, method, signature string, body busBytes, fd *os.File, want string) (*busReader, error) {
+	if err := b.conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		return nil, err
+	}
 	b.serial++
 	var fields busBytes
 	field := func(id byte, typ, value string) {
@@ -191,6 +200,22 @@ func (b *queryBus) call(dest, path, iface, method, signature string, body busByt
 			if _, dup := values[key]; dup {
 				return nil, ErrUnverified
 			}
+			// Reply serial, destination, sender, signature and descriptor count
+			// have fixed variant types in the D-Bus wire protocol.
+			switch key {
+			case 5, 9:
+				if kind != "u" {
+					return nil, ErrUnverified
+				}
+			case 4, 6, 7:
+				if kind != "s" {
+					return nil, ErrUnverified
+				}
+			case 8:
+				if kind != "g" {
+					return nil, ErrUnverified
+				}
+			}
 			switch kind {
 			case "s", "o":
 				values[key] = h.str()
@@ -226,46 +251,65 @@ func (b *queryBus) call(dest, path, iface, method, signature string, body busByt
 	}
 	return nil, ErrUnverified
 }
-func lookupManager(endpoint string, pidfd *os.File, service bool) (managerIdentity, error) {
-	var id managerIdentity
-	if !isPIDFD(pidfd) {
-		return id, ErrUnverified
-	}
+func openManager(endpoint string) (_ *queryBus, errOut error) {
 	conn, err := net.DialTimeout("unix", endpoint, 500*time.Millisecond)
 	if err != nil {
-		return id, err
+		return nil, err
 	}
-	defer conn.Close()
+	defer func() {
+		if errOut != nil {
+			conn.Close()
+		}
+	}()
 	if err = conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
-		return id, err
+		return nil, err
 	}
 	b := queryBus{conn: conn.(*net.UnixConn), reader: bufio.NewReaderSize(conn, 4096)}
 	if err = b.auth(); err != nil {
-		return id, err
+		return nil, err
 	}
 	const busPath = "/org/freedesktop/DBus"
 	r, err := b.call(busName, busPath, busName, "Hello", "", nil, nil, "s")
 	if err != nil {
-		return id, err
+		return nil, err
 	}
 	b.unique = r.str()
 	if !r.complete() || !strings.HasPrefix(b.unique, ":") {
-		return id, ErrUnverified
+		return nil, ErrUnverified
 	}
 	var body busBytes
 	body.str(managerName)
 	r, err = b.call(busName, busPath, busName, "GetNameOwner", "s", body, nil, "s")
 	if err != nil {
-		return id, err
+		return nil, err
 	}
 	owner := r.str()
 	if !r.complete() || !strings.HasPrefix(owner, ":") {
-		return id, ErrUnverified
+		return nil, ErrUnverified
 	}
 	b.manager = owner
-	body = nil
+	return &b, nil
+}
+
+func lookupManager(endpoint string, pidfd *os.File, service bool) (managerIdentity, error) {
+	if !isPIDFD(pidfd) {
+		return managerIdentity{}, ErrUnverified
+	}
+	b, err := openManager(endpoint)
+	if err != nil {
+		return managerIdentity{}, err
+	}
+	defer b.conn.Close()
+	return b.identity(pidfd, service, "")
+}
+
+// Keep the same authenticated bus connection and unique manager owner across
+// all calls in an inspection. call checks the sender of every reply.
+func (b *queryBus) identity(pidfd *os.File, service bool, expectedPath string) (managerIdentity, error) {
+	var id managerIdentity
+	var body busBytes
 	body.word(0)
-	r, err = b.call(managerName, "/org/freedesktop/systemd1", managerName+".Manager", "GetUnitByPIDFD", "h", body, pidfd, "osay")
+	r, err := b.call(managerName, "/org/freedesktop/systemd1", managerName+".Manager", "GetUnitByPIDFD", "h", body, pidfd, "osay")
 	if err != nil {
 		return id, err
 	}
@@ -275,27 +319,38 @@ func lookupManager(endpoint string, pidfd *os.File, service bool) (managerIdenti
 		return id, ErrUnverified
 	}
 	id.Invocation = hex.EncodeToString(r.take(16))
-	if !r.complete() || id.Invocation == strings.Repeat("0", 32) || !strings.HasPrefix(unitPath, "/org/freedesktop/systemd1/unit/") {
+	if !r.complete() || (expectedPath != "" && unitPath != expectedPath) || id.Invocation == strings.Repeat("0", 32) || !strings.HasPrefix(unitPath, "/org/freedesktop/systemd1/unit/") {
 		return id, ErrUnverified
 	}
 	if service {
 		if !strings.HasSuffix(id.Unit, ".service") {
 			return id, errors.New("pidfd is outside a service")
 		}
-		body = nil
-		body.str(managerName + ".Service")
-		body.str("MainPID")
-		r, err = b.call(managerName, unitPath, "org.freedesktop.DBus.Properties", "Get", "ss", body, nil, "v")
+		id.MainPID, err = b.serviceUint(unitPath, "MainPID")
 		if err != nil {
 			return id, err
 		}
-		if r.sig() != "u" {
-			return id, ErrUnverified
-		}
-		id.MainPID = r.word()
-		if !r.complete() || id.MainPID <= 1 {
+		if id.MainPID <= 1 {
 			return id, ErrUnverified
 		}
 	}
 	return id, nil
+}
+
+func (b *queryBus) serviceUint(path, property string) (uint32, error) {
+	var body busBytes
+	body.str(managerName + ".Service")
+	body.str(property)
+	r, err := b.call(managerName, path, "org.freedesktop.DBus.Properties", "Get", "ss", body, nil, "v")
+	if err != nil {
+		return 0, err
+	}
+	if r.sig() != "u" {
+		return 0, ErrUnverified
+	}
+	value := r.word()
+	if !r.complete() {
+		return 0, ErrUnverified
+	}
+	return value, nil
 }

@@ -1,0 +1,1 @@
+    <allow send_type="method_call" send_destination="org.freedesktop.systemd1" send_path="/org/freedesktop/systemd1/unit/gosung2b2c1_2dsupervisor_2eservice" send_interface="org.freedesktop.systemd1.Service" send_member="DumpFileDescriptorStore" max_fds="0"/>

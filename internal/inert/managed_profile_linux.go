@@ -123,10 +123,14 @@ func (m *ManagedLaunch) receiveProfile(s launchSession, c launchClaim) error {
 		return err
 	}
 	m.escrow, err = r.QueueProfileEscrow(s.channel)
-	if err == nil {
-		fmt.Fprintln(os.Stderr, "inert profile queued and barrier closed; independent store inspection required")
+	if err != nil {
+		return err
 	}
-	return err
+	if err := m.inspectProfile(m.escrow, c.Supervisor, r.expected); err != nil {
+		return fmt.Errorf("inspect queued profile: %w", err)
+	}
+	fmt.Fprintln(os.Stderr, "inert profile store metadata matched; local profile flock verified")
+	return nil
 }
 
 type profileAck struct {
@@ -174,6 +178,9 @@ func (m *ManagedLaunch) CheckRestoredEscrow(f *os.File) error {
 	if err != nil || observed.Unit != m.role.unit() || observed.MainPID != uint32(os.Getpid()) ||
 		observed.Invocation == c.Supervisor {
 		return ErrUnverified
+	}
+	if err := m.inspectProfile(f, observed.Invocation, e); err != nil {
+		return err
 	}
 	m.recovery = true
 	return nil
